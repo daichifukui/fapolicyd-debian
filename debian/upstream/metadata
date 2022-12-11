@@ -1,0 +1,5 @@
+Name: fapolicyd
+Repository: https://github.com/linux-application-whitelisting/fapolicyd.git
+Repository-Browse: https://github.com/linux-application-whitelisting/fapolicyd
+Bug-Submit: https://github.com/linux-application-whitelisting/fapolicyd/issues
+Contact: Steve Grubb <sgrubb@redhat.com>

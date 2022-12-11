@@ -1,0 +1,8 @@
+#!/usr/bin/dh-exec
+debian/fapolicyd/etc/bash_completion.d/fapolicyd.bash_completion => /usr/share/bash-completion/completions/fapolicyd
+#debian/fapolicyd/etc
+#lib/systemd/system
+#lib/udev/rules.d
+#debian/fapolicyd/usr/sbin
+#debian/fapolicyd/usr/lib
+#debian/fapolicyd/usr/share/man

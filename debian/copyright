@@ -1,0 +1,191 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: fapolicyd
+Upstream-Contact: https://github.com/linux-application-whitelisting/fapolicyd
+Source: https://github.com/linux-application-whitelisting/fapolicyd.git
+
+Files: *
+Copyright: 2016 - 2022,Red Hat Inc.
+License: GPL-3+
+
+Files: rules.d/Makefile.am
+ src/cli/fapolicyd-cli.c
+ src/cli/file-cli.c
+ src/cli/file-cli.h
+ src/daemon/mounts.c
+ src/daemon/mounts.h
+ src/library/backend-manager.c
+ src/library/backend-manager.h
+ src/library/escape.c
+ src/library/escape.h
+ src/library/fapolicyd-backend.h
+ src/library/fapolicyd-defs.h
+ src/library/fd-fgets.c
+ src/library/file-backend.c
+ src/library/lru.c
+ src/library/object.h
+ src/library/paths.h
+ src/library/string-util.c
+ src/library/string-util.h
+ src/library/subject-attr.c
+ src/library/trust-file.c
+ src/library/trust-file.h
+Copyright: 2016,2019,2022, Red Hat Inc.
+  2016,2019, Red Hat Inc.
+  2016,2020, Red Hat Inc.
+  2019,Red Hat Inc.
+  2019-2020, Red Hat Inc.
+  2019-2022, Red Hat Inc.
+  2020,2022, Red Hat Inc.
+  2020, Red Hat Inc.
+  2021, Red Hat Inc.
+  2022, Red Hat Inc.
+License: GPL-2+
+
+Files: doc/Makefile.am
+ src/daemon/notify.h
+ src/library/attr-sets.c
+ src/library/attr-sets.h
+ src/library/llist.c
+ src/library/llist.h
+ src/library/lru.h
+ src/library/message.c
+ src/library/message.h
+ src/library/nv.h
+ src/library/object-attr.c
+ src/library/object-attr.h
+ src/library/object.c
+ src/library/rpm-backend.c
+ src/library/subject.c
+ src/library/subject.h
+Copyright: 2016,2018, Red Hat Inc., Durham, North Carolina.
+  2016,2019, Red Hat Inc., Durham, North Carolina.
+  2016, Red Hat Inc., Durham, North Carolina.
+  2018, Red Hat Inc., Durham, North Carolina.
+  2020, Red Hat Inc., Durham, North Carolina.
+License: GPL-2+
+
+Files: src/daemon/fapolicyd.c
+ src/library/database.c
+ src/library/database.h
+ src/library/file.c
+ src/library/process.c
+ src/library/process.h
+Copyright: 2016,2018-22 Red Hat Inc.
+  2016,2019-22 Red Hat Inc.
+  2016,2020-22 Red Hat Inc.
+  2018-22 Red Hat Inc.
+License: GPL-2+
+
+Files: src/library/fd-fgets.h
+ src/library/queue.c
+ src/library/queue.h
+ src/tests/Makefile.am
+Copyright: 2016,2018,2022, Red Hat Inc.
+  2019-2020,2022, Red Hat Inc.
+  2020 Red Hat Inc.
+License: LGPL-2.1+
+
+Files: src/library/daemon-config.h
+ src/library/event.c
+ src/library/rules.c
+Copyright: 2016, 2018, -20 Red Hat Inc.
+  2016,2018,2019-20 Red Hat Inc.
+  2018-20 Red Hat Inc.
+License: GPL-2+
+
+Files: src/library/file.h
+ src/library/subject-attr.h
+Copyright: 2016,2018-20,2022 Red Hat Inc.
+  2016,2019-20,2022 Red Hat Inc.
+License: GPL-2+
+
+Files: src/library/rules.h
+Copyright: 2016-17,2019 Red Hat Inc., Durham, North Carolina.
+License: GPL-2+
+
+Files: src/daemon/notify.c
+Copyright: 2016-18,22 Red Hat Inc.
+License: GPL-2+
+
+Files: src/library/event.h
+Copyright: 2016,2018-19 Red Hat Inc.
+License: GPL-2+
+
+Files: src/library/conf.h
+Copyright: 2018-20,22 Red Hat Inc.
+License: GPL-2+
+
+Files: src/library/policy.c
+Copyright: 2016,2019-22 Red Hat
+License: GPL-2+
+
+Files: src/library/policy.h
+Copyright: 2016,2020, Red Hat
+License: GPL-2+
+
+Files: src/library/daemon-config.c
+Copyright: 2018-22 Red Hat Inc.
+License: LGPL-2.1+
+
+Files: src/library/avl.c
+Copyright: Costa Tsaousis
+           1998-2004, Free Software Foundation, Inc.
+           Steve Grubb
+License: LGPL-2.1+
+
+Files: debian/*
+License: GPL-3+
+Copyright: 2022, Nobuhiro Iwamatsu <iwamatsu@debian.org>
+
+License: GPL-2+
+ This program is free software; you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation; either version 2 of the License, or
+ (at your option) any later version.
+ .
+ This program is distributed in the hope that it will be useful,
+ but WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ GNU General Public License for more details.
+ .
+ You should have received a copy of the GNU General Public License along
+ with this program; if not, write to the Free Software Foundation, Inc.,
+ 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ .
+ On Debian systems, the complete text of the GNU General Public
+ License version 2 can be found in `/usr/share/common-licenses/GPL-2'.
+
+License: GPL-3+
+ This program is free software; you can redistribute it and/or modify it under
+ the terms of the GNU General Public License as published by the Free Software
+ Foundation; either version 3 of the License, or (at your option) any later
+ version.
+ .
+ This program is distributed in the hope that it will be useful, but WITHOUT ANY
+ WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+ PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+ .
+ You should have received a copy of the GNU General Public License along with
+ this package; if not, write to the Free Software Foundation, Inc., 51 Franklin
+ St, Fifth Floor, Boston, MA  02110-1301 USA
+ .
+ On Debian systems, the full text of the GNU General Public License version 3
+ can be found in the file `/usr/share/common-licenses/GPL-3'.
+
+License: LGPL-2.1+
+ This program is free software; you can redistribute it and/or modify
+ it under the terms of the GNU Lesser General Public License as published by
+ the Free Software Foundation; either version 2.1, or (at your option)
+ any later version.
+ .
+ This program is distributed in the hope that it will be useful,
+ but WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ GNU Lesser General Public License for more details.
+ .
+ You should have received a copy of the GNU Lesser General Public License along
+ with this program; if not, write to the Free Software Foundation,
+ Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
+ .
+ On Debian systems, the complete text of the GNU Lesser General Public
+ License version 2.1 can be found in ‘/usr/share/common-licenses/LGPL-2.1’.
