@@ -23,6 +23,6 @@ Architecture: linux-any
 Section: utils
 Depends: ${misc:Depends},
          ${shlibs:Depends}
-Pre-Depends: ${misc:Pre-Depends}
+Pre-Depends: ${misc:Pre-Depends}, adduser
 Description: File Access Policy Daemon
  Fapolicyd is a simple application whitelisting daemon for Linux.
