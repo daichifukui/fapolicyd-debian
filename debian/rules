@@ -11,6 +11,9 @@ DEB_BUILD_MAINT_OPTIONS := hardening=+all
 include /usr/share/dpkg/buildflags.mk
 include /usr/share/dpkg/pkg-info.mk
 
+LD_SO_PATH=`readelf -e /usr/bin/dash | grep Requesting | sed 's/.$//' \
+		| rev | cut -d" " -f1 | rev`
+
 %:
 	dh $@ --with autoreconf --exclude=.la
 
@@ -18,6 +21,14 @@ override_dh_auto_configure:
 	dh_auto_configure -- --without-rpm
 
 override_dh_install:
+	# generate rules for python
+	sed -i "s/%python3_path%/`readlink -f /usr/bin/python3 | \
+		sed 's/\//\\\\\//g'`/g" \
+		$(CURDIR)/debian/fapolicyd/usr/share/fapolicyd/sample-rules/*.rules
+	# Detect run time linker directly from dash
+	sed -i "s|%ld_so_path%|`realpath $${LD_SO_PATH}`|g" \
+		$(CURDIR)/debian/fapolicyd/usr/share/fapolicyd/sample-rules/*.rules
+
 	rm -rf $(CURDIR)/debian/fapolicyd/usr/lib/*/*.la
 	rm -rf $(CURDIR)/debian/fapolicyd/usr/lib/*/*.a
 	rm -rf $(CURDIR)/debian/fapolicyd/etc/bash_completion.d
