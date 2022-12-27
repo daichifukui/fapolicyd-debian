@@ -1,0 +1,18 @@
+#!/bin/sh
+set -e
+
+# add fapolicyd user/group if needed.
+if ! getent group fapolicyd >/dev/null; then
+	addgroup --system fapolicyd
+fi
+if ! getent passwd fapolicyd >/dev/null; then
+	mkdir --mode=0755 -p "${DPKG_ROOT:-/}run/fapolicyd"
+	adduser --system --quiet --ingroup fapolicyd \
+		--home /run/fapolicyd/ --no-create-home \
+		fapolicyd
+fi
+
+chown fapolicyd:fapolicyd /var/lib/fapolicyd
+chmod 2775 /var/lib/fapolicyd
+
+#DEBHELPER#
