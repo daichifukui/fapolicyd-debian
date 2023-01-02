@@ -28,6 +28,8 @@ override_dh_install:
 	sed -i "s|%ld_so_path%|`realpath $(LD_SO_PATH)`|g" \
 		$(CURDIR)/debian/fapolicyd/usr/share/fapolicyd/sample-rules/*.rules
 
+	dh_install
+
 	rm -rf $(CURDIR)/debian/fapolicyd/usr/lib/*/*.la
 	rm -rf $(CURDIR)/debian/fapolicyd/usr/lib/*/*.a
 	rm -rf $(CURDIR)/debian/fapolicyd/etc/bash_completion.d
