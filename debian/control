@@ -20,7 +20,6 @@ Homepage: https://github.com/linux-application-whitelisting/fapolicyd
 
 Package: fapolicyd
 Architecture: linux-any
-Section: utils
 Depends: ${misc:Depends},
          ${shlibs:Depends}
 Pre-Depends: ${misc:Pre-Depends}, adduser
