@@ -1,3 +1,2 @@
-usr/share/bash-completion/completions
 var/lib/fapolicyd
 etc/fapolicyd/rules.d/
