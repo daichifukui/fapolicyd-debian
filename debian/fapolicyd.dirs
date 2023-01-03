@@ -1,2 +1,3 @@
 var/lib/fapolicyd
 etc/fapolicyd/rules.d/
+usr/lib/tmpfiles.d/

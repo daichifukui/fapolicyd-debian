@@ -1,2 +1,4 @@
 #!/usr/bin/dh-exec
 debian/fapolicyd/etc/bash_completion.d/fapolicyd.bash_completion => /usr/share/bash-completion/completions/fapolicyd
+init/fapolicyd-tmpfiles.conf => /usr/lib/tmpfiles.d/fapolicyd.conf
+init/fapolicyd.trust /etc/fapolicyd/trust.d/
