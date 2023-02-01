@@ -119,7 +119,7 @@ index a25167d..0000000
 -Zoltan Fridrich
 diff --git a/doc/fapolicyd-cli.8 b/doc/fapolicyd-cli.8
 new file mode 100644
-index 0000000..a25167d
+index 0000000..c76f65a
 --- /dev/null
 +++ b/doc/fapolicyd-cli.8
 @@ -0,0 +1,67 @@

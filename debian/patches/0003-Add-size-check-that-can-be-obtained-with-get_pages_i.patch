@@ -1,4 +1,3 @@
-From e189eaedd5983efd29d38ed436d392f9652f2810 Mon Sep 17 00:00:00 2001
 From: Nobuhiro Iwamatsu <iwamatsu@nigauri.org>
 Date: Tue, 3 Jan 2023 06:24:44 +0900
 Subject: [PATCH] Add size check that can be obtained with get_pages_in_use()
@@ -51,6 +50,3 @@ index 8d09231..68f7046 100644
  	max_pages = stat.me_mapsize / size;
  	unsigned long percent = max_pages ? (100*pages)/max_pages : 0;
  	if (percent > 80)
--- 
-2.36.1
-

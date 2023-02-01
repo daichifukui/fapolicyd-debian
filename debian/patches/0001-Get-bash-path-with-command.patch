@@ -1,4 +1,3 @@
-From 2f17df2d1e840215cf446d01f932cde4b563f313 Mon Sep 17 00:00:00 2001
 From: Nobuhiro Iwamatsu <iwamatsu@nigauri.org>
 Date: Sun, 11 Dec 2022 17:27:52 +0900
 Subject: [PATCH] Get bash path with command
@@ -24,6 +23,3 @@ index 0e269e9..c0c8aa3 100644
    xpath=`realpath $xpath1`
    if test ! -f "$xpath" ; then
      AC_MSG_ERROR([Cant find the dynamic linker])
--- 
-2.36.1
-
