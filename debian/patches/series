@@ -1,3 +1,4 @@
 0001-Get-bash-path-with-command.patch
 0002-doc-Fix-section-number.patch
 0003-Add-size-check-that-can-be-obtained-with-get_pages_i.patch
+0004-Move-manpage-for-fapolicyd-cli-from-section-1-to-8.patch
