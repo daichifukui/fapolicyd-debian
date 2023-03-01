@@ -10,9 +10,8 @@ if ! getent passwd fapolicyd >/dev/null; then
 	adduser --system --quiet --ingroup fapolicyd \
 		--home /run/fapolicyd/ --no-create-home \
 		fapolicyd
+	mkdir --mode=2755 -p "${DPKG_ROOT:-/}var/lib/fapolicyd"
+	chown fapolicyd:fapolicyd "${DPKG_ROOT:-/}var/lib/fapolicyd"
 fi
-
-chown fapolicyd:fapolicyd /var/lib/fapolicyd
-chmod 2775 /var/lib/fapolicyd
 
 #DEBHELPER#
