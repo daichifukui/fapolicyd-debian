@@ -1,3 +1,10 @@
+fapolicyd (1.1.7-3) unstable; urgency=medium
+
+  * d/fapolicyd.postinst: Create /var/lib/fapolicyd. (Closes: #1030968)
+  * d/fapolicyd.postrm: Remove /var/lib/fapolicyd.
+
+ -- Nobuhiro Iwamatsu <iwamatsu@debian.org>  Thu, 02 Mar 2023 06:54:12 +0900
+
 fapolicyd (1.1.7-2) unstable; urgency=medium
 
   [ Fukui Daichi ]
