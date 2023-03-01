@@ -3,6 +3,7 @@ set -e
 
 if [ "$1" = purge ]; then
 	rm -rf "${DPKG_ROOT:-/}var/run/fapolicyd" || true
+	rm -rf "${DPKG_ROOT:-/}var/lib/fapolicyd" || true
 	userdel fapolicyd >/dev/null 2>&1 || true
 	groupdel fapolicyd >/dev/null 2>&1 || true
 fi
