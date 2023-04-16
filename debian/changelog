@@ -1,3 +1,11 @@
+fapolicyd (1.1.7-4) unstable; urgency=medium
+
+  * Fix install path of systemd service file from /usr/lib/systemd/system
+    to /usr/lib/systemd . (Closes: #1034238)
+    Add d/patches/0007-Install-service-file-to-usr-lib-systemd.patch
+
+ -- Nobuhiro Iwamatsu <iwamatsu@debian.org>  Sun, 16 Apr 2023 19:34:20 +0900
+
 fapolicyd (1.1.7-3) unstable; urgency=medium
 
   * d/fapolicyd.postinst: Create /var/lib/fapolicyd. (Closes: #1030968)
