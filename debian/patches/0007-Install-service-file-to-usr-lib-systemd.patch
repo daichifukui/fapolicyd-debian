@@ -1,0 +1,34 @@
+From de3bc36a4a93ff472dd3c2261c7f380c95328149 Mon Sep 17 00:00:00 2001
+From: Nobuhiro Iwamatsu <iwamatsu@nigauri.org>
+Date: Sun, 16 Apr 2023 19:24:04 +0900
+Subject: [PATCH] Install service file to /usr/lib/systemd/
+
+Signed-off-by: Nobuhiro Iwamatsu <iwamatsu@nigauri.org>
+---
+ configure.ac | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/configure.ac b/configure.ac
+index fd101c9..1d9bd26 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -70,9 +70,13 @@ if test x$use_rpm = xyes ; then
+ fi
+ AM_CONDITIONAL(WITH_RPM, test x$use_rpm = xyes)
+ 
+-dnl FIXME some day pass this on the command line
+-def_systemdsystemunitdir=${prefix}/lib/systemd/system
+-AC_SUBST([systemdsystemunitdir], [$def_systemdsystemunitdir])
++AC_ARG_WITH([systemdsystemunitdir],
++        AS_HELP_STRING([--with-systemdsystemunitdir=DIR], [Directory for systemd service files]),
++        [], [with_systemdsystemunitdir=$($PKG_CONFIG --variable=systemdsystemunitdir systemd)])
++if test "x$with_systemdsystemunitdir" != xno; then
++        AC_SUBST([systemdsystemunitdir], [$with_systemdsystemunitdir])
++fi
++AM_CONDITIONAL(HAVE_SYSTEMD, [test -n "$with_systemdsystemunitdir" -a "x$with_systemdsystemunitdir" != xno ])
+ 
+ echo .
+ echo Checking for required header files
+-- 
+2.36.1
+
