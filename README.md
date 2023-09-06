@@ -238,30 +238,34 @@ it will output some performance statistic like this into
 
 ```
 Permissive: false
+q_size: 640
 Inter-thread max queue depth 7
-Allowed accesses: 116103
-Denied accesses: 17
-Database max pages: 40960
-Database pages in use: 27954 (68%)
+Allowed accesses: 70397
+Denied accesses: 4
+Trust database max pages: 14848
+Trust database pages in use: 10792 (72%)
 
-Object cache size: 6151
-Object slots in use: 6086
-Object hits: 110034
-Object misses: 34984
-Object evictions: 28898
+Subject cache size: 1549
+Subject slots in use: 369 (23%)
+Subject hits: 70032
+Subject misses: 455
+Subject evictions: 86 (0%)
 
-Subject cache size: 1031
-Subject slots in use: 1023
-Subject hits: 115097
-Subject misses: 6770
-Subject evictions: 5747
+Object cache size: 8191
+Object slots in use: 6936 (84%)
+Object hits: 63465
+Object misses: 17964
+Object evictions: 11028 (17%)
+
 ```
 
 In this report, you can see that the internal request queue maxed out at 7.
 This means that the daemon had at most 7 threads/processes waiting. This
 shows that it got a little backed up but was handling requests pretty quick.
-If this number were big, like more than 200, then some action might need to
-be taken.
+If this number were big, like more than 200, then increasing the q_size may
+be necessary. Note that if you go above 1015, then systemd might need to be
+told to allow more than 1024 descriptors. In the fapolicyd.service file, you
+will need to add LimitNOFILE=16384 or some number bigger than your queue.
 
 Another statistic worth looking at is the hits to evictions ratio. When a
 request has nowhere to put information, it has to evict something to make
@@ -274,13 +278,21 @@ but could be better. This would suggest that for the workload on that system,
 the cache could be a little bigger. If the number used for the cache size is
 a prime number, you will get less cache churn due to collisions than if it
 had a common denominator. Some primes you might consider for cache size are:
-1021, 1549, 2039, 4099, 6143, 8191, 10243, 12281, 16381, 20483, etc.
+1021, 1549, 2039, 4099, 6143, 8191, 10243, 12281, 16381, 20483, 24571,
+28669, 32687, 40961, 49157, 57347, 65353, etc.
 
 Also, it should be mentioned that the more rules in the policy, the more
 rules it will have to iterate over to make a decision. As for the system
 performance impact, this is very workload dependent. For a typical desktop
 scenario, you won't notice it's running. A system that opens lots of random
 files for short periods of time will have more impact.
+
+Another configuration option that can affect performance is the integrity
+setting. If this is set to sha256, then every miss in the object cache will
+cause a hash to be calculated on the file being accessed. One trade-off would
+be to use size checking rather than sha256. This is not as secure, but it is
+an option if performance is problematic.
+
 
 MEMORY USAGE
 ------------
@@ -386,9 +398,10 @@ total  file
 ```
 
 However, you probably want to know the rule that is blocking it. Unfortunately
-the audit system cannot tell you this. What you can do is change the decisions
-to deny_log. This will write the event to syslog as well as the audit log. In
-syslog, you will have the same output as the debug mode.
+the audit system cannot tell you this unless you are using the 6.3 kernel or
+later. What you can do is change the decisions to deny_log. This will write
+the event to syslog as well as the audit log. In syslog, you will have the
+same output as the debug mode.
 
 The shipped rules expect that everything installed is in the trust database.
 If you have installed anything by unzipping it or untarring it, then you need
@@ -475,6 +488,10 @@ fapolicyd-cli --dump-db
 ```
 
 which will dump which database the entry came from, path, size, and hash value.
+
+GUI
+---
+If you need a GUI to create policy, manage trust, analyze policy, test policy, and deploy rules, you might want to checkout the [fapolicy-analyzer](https://github.com/ctc-oss/fapolicy-analyzer) project. RPM packages are in Fedora and EPEL.
 
 FAQ
 ---

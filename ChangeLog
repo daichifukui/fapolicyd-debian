@@ -1,3 +1,24 @@
+1.3.2
+- Remove LimitNOFILE and instead setrlimit more carefully
+- Sync q_size to the documentation
+
+1.3.1
+- Fix not complete patch for filter file renaming
+
+1.3
+- Be consistent in updating and removing file system marks
+- Add escaping to /proc/mount entries
+- Revise escaping of trust files
+- Add LimitNOFILE to the service file
+- Add dpkg support (Stephen Tridgell)
+- Add support for runtime reloading of rules
+
+1.2
+- On shutdown when running reports, if trust db empty warn (Nobuhiro Iwamatsu)
+- Extend state machine to skip opens after exec until dyn linker found
+- Control filtering of unwanted files in rpm backend with config file
+- Add support for logging rule number of decision in the audit event
+
 1.1.7
 - Re-add dropped FAN_MARK_MOUNT for monitoring events (Steven Brzozowski)
 - Make some updates to allow running without an rpm back successful

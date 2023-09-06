@@ -44,6 +44,7 @@
 #include "notify.h"
 #include "policy.h"
 #include "event.h"
+#include "escape.h"
 #include "fd-fgets.h"
 #include "file.h"
 #include "database.h"
@@ -57,7 +58,7 @@
 
 
 // Global program variables
-unsigned int debug = 0, permissive = 0;
+unsigned int debug_mode = 0, permissive = 0;
 
 // Signal handler notifications
 volatile atomic_bool stop = 0, hup = 0, run_stats = 0;
@@ -66,11 +67,11 @@ volatile atomic_bool stop = 0, hup = 0, run_stats = 0;
 static conf_t config;
 // This holds info about all file systems to watch
 struct fs_avl {
-	avl_tree index;
+	avl_tree_t index;
 };
 // This is the data about a specific file system to watch
 typedef struct fs_data {
-        avl avl;        // This has to be first
+        avl_t avl;        // This has to be first
         const char *fs_name;
 } fs_data_t;
 static struct fs_avl filesystems;
@@ -127,10 +128,10 @@ static void free_filesystem(fs_data_t *s)
 
 static void destroy_filesystem(void)
 {
-	avl *cur = filesystems.index.root;
+	avl_t *cur = filesystems.index.root;
 
 	fs_data_t *tmp =(fs_data_t *)avl_remove(&filesystems.index, cur);
-	if ((avl *)tmp != cur)
+	if ((avl_t *)tmp != cur)
 		msg(LOG_DEBUG, "filesystem: removal of invalid node");
 	free_filesystem(tmp);
 }
@@ -145,7 +146,7 @@ static void destroy_fs_list(void)
 
 static int add_filesystem(fs_data_t *f)
 {
-	fs_data_t *tmp = (fs_data_t *)avl_insert(&filesystems.index,(avl *)(f));
+	fs_data_t *tmp=(fs_data_t *)avl_insert(&filesystems.index,(avl_t *)(f));
 	if (tmp) {
 		if (tmp != f) {
 			msg(LOG_DEBUG, "fs_list: duplicate filesystem found");
@@ -174,7 +175,7 @@ static fs_data_t *find_filesystem(const char *f)
 	fs_data_t tmp;
 
 	tmp.fs_name = f;
-	return (fs_data_t *)avl_search(&filesystems.index, (avl *) &tmp);
+	return (fs_data_t *)avl_search(&filesystems.index, (avl_t *) &tmp);
 }
 
 
@@ -227,9 +228,9 @@ static void usr1_handler(int sig __attribute__((unused)))
  */
 static void reconfigure(void)
 {
-	update_trust_database();
+	set_reload_rules();
 
-	// TODO: Update rules
+	set_reload_trust_database();
 
 	// TODO: Update configuration
 }
@@ -315,8 +316,7 @@ static int become_daemon(void)
 
 
 // Returns 1 if we care about the entry and 0 if we do not
-static int check_mount_entry(const char *device, const char *point,
-	const char *type)
+static int check_mount_entry(const char *point, const char *type)
 {
 	// Some we know we don't want
 	if (strcmp(point, "/run") == 0)
@@ -353,8 +353,10 @@ static void handle_mounts(int fd)
 			// Parse it
 			sscanf(buf, "%1024s %4096s %31s %127s %d %d\n",
 			    device, point, type, mntops, &fs_req, &fs_passno);
+			unescape_shell(device, strlen(device));
+			unescape_shell(point, strlen(point));
 			// Is this one that we care about?
-			if (check_mount_entry(device, point, type)) {
+			if (check_mount_entry(point, type)) {
 				// Can we find it in the old list?
 				if (mlist_find(m, point)) {
 					// Mark no change
@@ -447,23 +449,22 @@ int main(int argc, const char *argv[])
 	struct pollfd pfd[2];
 	struct sigaction sa;
 	struct rlimit limit;
-	int rc, i;
 
 	if (argc > 1 && strcmp(argv[1], "--help") == 0)
 		usage();
-	set_message_mode(MSG_STDERR, debug);
+	set_message_mode(MSG_STDERR, debug_mode);
 	if (load_daemon_config(&config)) {
 		free_daemon_config(&config);
 		msg(LOG_ERR, "Exiting due to bad configuration");
 		return 1;
 	}
 	permissive = config.permissive;
-	for (i=1; i < argc; i++) {
+	for (int i=1; i < argc; i++) {
 		if (strcmp(argv[i], "--debug") == 0) {
-			debug = 1;
+			debug_mode = 1;
 			set_message_mode(MSG_STDERR, DBG_YES);
 		} else if (strcmp(argv[i], "--debug-deny") == 0) {
-			debug = 2;
+			debug_mode = 2;
 			set_message_mode(MSG_STDERR, DBG_YES);
 		} else if (strcmp(argv[i], "--permissive") == 0) {
 			permissive = 1;
@@ -515,18 +516,29 @@ int main(int argc, const char *argv[])
 	limit.rlim_cur = RLIM_INFINITY;
 	limit.rlim_max = RLIM_INFINITY;
 	setrlimit(RLIMIT_FSIZE, &limit);
-	setrlimit(RLIMIT_NOFILE, &limit);
+	getrlimit(RLIMIT_NOFILE, &limit);
+	if (limit.rlim_max >= 16384)
+		limit.rlim_cur = limit.rlim_max;
+	else
+		limit.rlim_max = limit.rlim_cur = 16834;
+
+	if (setrlimit(RLIMIT_NOFILE, &limit))
+		msg(LOG_WARNING, "Can't increase file number rlimit - %s",
+		    strerror(errno));
+	else
+		msg(LOG_INFO,"Can handle %lu file descriptors", limit.rlim_cur);
 
 	// get more time slices because everything is waiting on us
-	rc = nice(-config.nice_val);
-	if (rc == -1)
+	errno = 0;
+	nice(-config.nice_val);
+	if (errno)
 		msg(LOG_WARNING, "Couldn't adjust priority (%s)",
 				strerror(errno));
 
 	// Load the rule configuration
-	if (load_config(&config))
+	if (load_rules(&config))
 		exit(1);
-	if (!debug) {
+	if (!debug_mode) {
 		if (become_daemon() < 0) {
 			msg(LOG_ERR, "Exiting due to failure daemonizing");
 			exit(1);
@@ -552,7 +564,7 @@ int main(int argc, const char *argv[])
 
 	if (preconstruct_fifo(&config)) {
 		unlink(pidfile);
-		msg(LOG_ERR, "Cannot contruct a pipe");
+		msg(LOG_ERR, "Cannot construct a pipe");
 		exit(1);
 	}
 
@@ -579,7 +591,7 @@ int main(int argc, const char *argv[])
 	// Init the database
 	if (init_database(&config)) {
 		destroy_event_system();
-		destroy_config();
+		destroy_rules();
 		destroy_fs_list();
 		free_daemon_config(&config);
 		unlink(pidfile);
@@ -598,6 +610,7 @@ int main(int argc, const char *argv[])
 
 	msg(LOG_INFO, "Starting to listen for events");
 	while (!stop) {
+		int rc;
 		if (hup) {
 			hup = 0;
 			msg(LOG_DEBUG, "Got SIGHUP");
@@ -657,7 +670,7 @@ int main(int argc, const char *argv[])
 		}
 	}
 	destroy_event_system();
-	destroy_config();
+	destroy_rules();
 	destroy_fs_list();
 	free_daemon_config(&config);
 

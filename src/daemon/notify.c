@@ -1,6 +1,6 @@
 /*
  * notify.c - functions handle recieving and enqueuing events
- * Copyright (c) 2016-18,22 Red Hat Inc.
+ * Copyright (c) 2016-18,2022-23 Red Hat Inc.
  * All Rights Reserved.
  *
  * This software may be freely redistributed and/or modified under the
@@ -46,6 +46,7 @@
 
 // External variables
 extern volatile atomic_bool stop, run_stats;
+extern unsigned int permissive;
 
 // Local variables
 static pid_t our_pid;
@@ -59,6 +60,7 @@ static volatile atomic_bool events_ready;
 static volatile atomic_int alive = 1;
 static int fd = -1;
 static uint64_t mask;
+static unsigned int mark_flag;
 
 // External functions
 void do_stat_report(FILE *f, int shutdown);
@@ -122,21 +124,20 @@ int init_fanotify(const conf_t *conf, mlist *m)
 	// Iterate through the mount points and add a mark
 	path = mlist_first(m);
 	while (path) {
-		unsigned int flags;
-retry_mark:
-		flags = FAN_MARK_ADD;
 #if defined HAVE_DECL_FAN_MARK_FILESYSTEM && HAVE_DECL_FAN_MARK_FILESYSTEM != 0
 		if (conf->allow_filesystem_mark)
-		    flags |= FAN_MARK_FILESYSTEM;
+		    mark_flag = FAN_MARK_FILESYSTEM;
 		else
-		    flags |= FAN_MARK_MOUNT;
+		    mark_flag = FAN_MARK_MOUNT;
 #else
 		if (conf->allow_filesystem_mark)
 			msg(LOG_ERR,
 	    "allow_filesystem_mark is unsupported for this kernel - ignoring");
-		flags |= FAN_MARK_MOUNT;
+		mark_flag = FAN_MARK_MOUNT;
 #endif
-		if (fanotify_mark(fd, flags, mask, -1, path) == -1) {
+retry_mark:
+		if (fanotify_mark(fd, FAN_MARK_ADD | mark_flag,
+				  mask, -1, path) == -1) {
 			/*
 			 * The FAN_OPEN_EXEC_PERM mask is not supported by
 			 * all kernel releases prior to 5.0. Retry setting
@@ -171,7 +172,7 @@ void fanotify_update(mlist *m)
 	while (m->cur) {
 		if (m->cur->status == ADD) {
 			// We will trust that the mask was set correctly
-			if (fanotify_mark(fd, FAN_MARK_ADD | FAN_MARK_MOUNT,
+			if (fanotify_mark(fd, FAN_MARK_ADD | mark_flag,
 					mask, -1, m->cur->path) == -1) {
 				msg(LOG_ERR,
 				    "Error (%s) adding fanotify mark for %s",
@@ -202,7 +203,8 @@ void shutdown_fanotify(mlist *m)
 
 	// Stop the flow of events
 	while (path) {
-		if (fanotify_mark(fd, FAN_MARK_FLUSH, 0, -1, path) == -1)
+		if (fanotify_mark(fd, FAN_MARK_FLUSH | mark_flag,
+				  0, -1, path) == -1)
 			msg(LOG_ERR, "Failed flushing path %s  (%s)",
 				path, strerror(errno));
 		path = mlist_next(m);
@@ -258,6 +260,7 @@ static void *deadmans_switch_thread_main(void *arg)
 	sigemptyset(&sigs);
 	sigaddset(&sigs, SIGTERM);
 	sigaddset(&sigs, SIGHUP);
+	sigaddset(&sigs, SIGUSR1);
 	sigaddset(&sigs, SIGINT);
 	sigaddset(&sigs, SIGSEGV);
 	pthread_sigmask(SIG_SETMASK, &sigs, NULL);
@@ -285,6 +288,7 @@ static void *decision_thread_main(void *arg)
 	sigemptyset(&sigs);
 	sigaddset(&sigs, SIGTERM);
 	sigaddset(&sigs, SIGHUP);
+	sigaddset(&sigs, SIGUSR1);
 	sigaddset(&sigs, SIGINT);
 	sigaddset(&sigs, SIGSEGV);
 	pthread_sigmask(SIG_SETMASK, &sigs, NULL);
@@ -322,7 +326,7 @@ static void *decision_thread_main(void *arg)
 				// Should never happen
 				clear_ready(); // Reset to reality
 				msg(LOG_DEBUG,
-					"queue size is 0 but event recieved");
+					"queue size is 0 but event received");
 				// limit processing to what we have
 				num = i;
 				goto out;
@@ -347,11 +351,15 @@ out:
 static void enqueue_event(const struct fanotify_event_metadata *metadata)
 {
 	if (q_append(q, metadata)) {
+		msg(LOG_ERR, "Failed to enqueue event for PID %d: "
+			"queue is full, please consider tuning q_size if issue happens often", metadata->pid);
 		// We have to deny. This allows the kernel to free it's
 		// memory related to this request. reply_event also closes
 		// the descriptor, so we don't need to do it here.
-		reply_event(fd, metadata, FAN_DENY);
-		msg(LOG_DEBUG, "enqueue error");
+		int decision = FAN_DENY;
+		if (permissive)
+			decision = FAN_ALLOW;
+		reply_event(fd, metadata, decision, NULL);
 	} else
 		set_ready();
 }
@@ -392,14 +400,15 @@ void handle_events(void)
 		if (metadata->fd >= 0) {
 			if (metadata->mask & mask) {
 				if (metadata->pid == our_pid)
-					reply_event(fd, metadata, FAN_ALLOW);
+					reply_event(fd, metadata, FAN_ALLOW,
+							NULL);
 				else
 					enqueue_event(metadata);
 			} else {
 				// This should never happen. Reply with deny
 				// which releases the descriptor and kernel
 				// memory. Continue processing what was read.
-				reply_event(fd, metadata, FAN_DENY);
+				reply_event(fd, metadata, FAN_DENY, NULL);
 			}
 		}
 		metadata = FAN_EVENT_NEXT(metadata, len);

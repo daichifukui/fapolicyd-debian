@@ -1,6 +1,6 @@
 /*
  * escape.c - Source file for escaping capability
- * Copyright (c) 2021 Red Hat Inc.
+ * Copyright (c) 2021,23 Red Hat Inc.
  * All Rights Reserved.
  *
  * This software may be freely redistributed and/or modified under the
@@ -30,6 +30,91 @@
 
 #include "message.h"
 
+static const char sh_set[] = "\"'`$\\!()| ";
+/*
+ * this function checks whether escaping is needed and if yes
+ * it returns positive value and this value represents the size
+ * of the string after escaping
+ */
+size_t check_escape_shell(const char *input)
+{
+	unsigned int len = strlen(input);
+	size_t i = 0, cnt = 0;
+
+	while (i < len) {
+		// \000
+		if (input[i] < 32)
+			cnt += 4;
+		// \\ \/
+		else if (strchr(sh_set, input[i]))
+			cnt += 2;
+		// non escaped char
+		else
+			cnt++;
+		i++;
+	}
+	// if no escaped char
+	if (cnt == len)
+		return 0;
+
+	return cnt;
+}
+
+#define MAX_SIZE 8192
+static char escape_buffer[MAX_SIZE];
+char *escape_shell(const char *input, const size_t expected_size)
+{
+	if(!input)
+		return NULL;
+
+	if (expected_size >= MAX_SIZE)
+		return NULL;
+
+	size_t len = strlen(input);
+
+	unsigned int i = 0, j = 0;
+	while (i < len) {
+		if ((unsigned char)input[i] < 32) {
+			escape_buffer[j++] = ('\\');
+			escape_buffer[j++] = ('0' + ((input[i] & 0300) >> 6));
+			escape_buffer[j++] = ('0' + ((input[i] & 0070) >> 3));
+			escape_buffer[j++] = ('0' + (input[i] & 0007));
+		} else if (strchr(sh_set, input[i])) {
+			escape_buffer[j++] = ('\\');
+			escape_buffer[j++] = input[i];
+		} else
+			escape_buffer[j++] = input[i];
+		i++;
+	}
+	escape_buffer[j] = '\0';	/* terminate string */
+
+	return escape_buffer;
+}
+
+#define isoctal(a) (((a) & ~7) == '0')
+void unescape_shell(char *s, const size_t len)
+{
+	size_t sz = 0;
+	char *buf = s;
+
+	while (*s) {
+		if (*s == '\\' && sz + 3 < len && isoctal(s[1]) &&
+		    isoctal(s[2]) && isoctal(s[3])) {
+
+			*buf++ = 64*(s[1] & 7) + 8*(s[2] & 7) + (s[3] & 7);
+			s += 4;
+			sz += 4;
+		} else if (*s == '\\' && sz + 2 < len) {
+			*buf++ = s[1];
+			s += 2;
+			sz += 2;
+		} else {
+			*buf++ = *s++;
+			sz++;
+		}
+	}
+	*buf = '\0';
+}
 
 #define IS_HEX(X) (isxdigit(X) > 0 && !(islower(X) > 0))
 
@@ -44,76 +129,8 @@ static char asciiHex2Bits(char X)
 	return (X - base) & 0X00FF;
 }
 
-
-/*
- * the function returns escaped copy of the input string
- * returned string should be freed by caller
- * it returns NULL in case of error
- *
-*/
-char *escape(const char *input, int mode)
-{
-	char buffer[4096 + 1] = {0};
-	size_t input_len = strlen(input);
-	size_t pos = 0;
-
-	for (size_t i = 0 ; i < input_len; i++) {
-		int should_escape = 0;
-
-		switch(mode) {
-
-		case EVERYTHING:
-			should_escape = 1;
-			break;
-
-		case WHITESPACES:
-			if (isblank(input[i]))
-				should_escape = 1;
-			break;
-
-		default:
-			return NULL;
-			break;
-
-		}
-
-		// always ascape % sign !!!
-		if (input[i] == '%')
-			should_escape = 1;
-
-		if (should_escape) {
-			char buff[4] = {0}; // "%A5\0"
-			int res = snprintf(buff, 4, "%c%02X", '%', input[i]);
-
-			if (res == -1)
-				return NULL;
-
-			/*
-			buffer[pos++] = buff[0]; // '%'
-			buffer[pos++] = buff[1]; // 'A'
-			buffer[pos++] = buff[2]; // '5'
-			*/
-
-			for (size_t ii = 0; ii < 3; ii++) {
-
-				if (pos >=(sizeof(buffer) - 1))
-					return NULL;
-
-				buffer[pos++] = buff[ii];
-			}
-
-		} else {
-
-			if (pos >=(sizeof(buffer) - 1))
-				return NULL;
-
-			buffer[pos++] = input[i];
-		}
-	}
-
-	return strdup(buffer);
-}
-
+// unescape old format of a trust file
+// it makes code backwards compatible
 char *unescape(const char *input)
 {
 	char buffer[4096 + 1] = {0};

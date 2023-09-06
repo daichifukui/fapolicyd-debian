@@ -1,25 +1,29 @@
 AC_REVISION($Revision: 1.3 $)dnl
-AC_INIT(fapolicyd,1.1.7)
-AC_PREREQ(2.12)dnl
-AM_CONFIG_HEADER(config.h)
+AC_INIT([fapolicyd],[1.3.2])
+AC_PREREQ([2.50])dnl
+AC_CONFIG_HEADERS([config.h])
 AC_CONFIG_MACRO_DIR([m4])
 
 AC_CANONICAL_TARGET
 AM_INIT_AUTOMAKE(foreign subdir-objects)
-AM_PROG_LIBTOOL
+LT_INIT
 AC_SUBST(LIBTOOL_DEPS)
 
 echo .
 echo Checking for programs
 AC_PROG_CC
 AM_PROG_CC_C_O
-AC_PROG_CC_C99
 AC_PROG_INSTALL
 AC_PROG_AWK
 PKG_PROG_PKG_CONFIG
 AC_CHECK_PROG([FILE_COMM], "file", "yes", "no")
 if test "$FILE_COMM" = "no"; then
 	AC_MSG_ERROR([Unable to find the file program need to build magic databases])
+fi
+AC_CHECK_MEMBER([struct fanotify_response_info_audit_rule.rule_number],
+		[perm=yes], [perm=no], [[#include <linux/fanotify.h>]])
+if test $perm = "yes"; then
+	AC_DEFINE(FAN_AUDIT_RULE_NUM, 1,[Define if kernel supports audit rule numbers])
 fi
 
 echo .
@@ -70,13 +74,24 @@ if test x$use_rpm = xyes ; then
 fi
 AM_CONDITIONAL(WITH_RPM, test x$use_rpm = xyes)
 
+withval=""
+AC_ARG_WITH(deb,
+AS_HELP_STRING([--with-deb],[Use the deb database as a trust source]),
+use_deb=$withval,use_deb=no)
+
+if test x$use_deb = xyes ; then
+    AC_CHECK_LIB(dpkg, pkg_array_init_from_hash, , [AC_MSG_ERROR([libdpkg not found])], -ldpkg)
+    AC_DEFINE(USE_DEB,1,[Define if you want to use the deb database as trust source.])
+    AC_CHECK_LIB(md, MD5Final, , [AC_MSG_ERROR([libmd is missing])], -lmd)
+fi
+AM_CONDITIONAL(WITH_DEB, test x$use_deb = xyes)
+
 dnl FIXME some day pass this on the command line
 def_systemdsystemunitdir=${prefix}/lib/systemd/system
 AC_SUBST([systemdsystemunitdir], [$def_systemdsystemunitdir])
 
 echo .
 echo Checking for required header files
-AC_HEADER_STDC
 AC_CHECK_HEADER(sys/fanotify.h, , [AC_MSG_ERROR(
 ["Couldn't find sys/fanotify.h...your kernel might not be new enough"] )])
 AC_CHECK_FUNCS(fexecve, [], [])
@@ -96,7 +111,8 @@ AC_CHECK_LIB(lmdb, mdb_env_create, , [AC_MSG_ERROR([liblmdb not found])], -llmdb
 
 LD_SO_PATH
 
-AC_OUTPUT(Makefile src/Makefile src/tests/Makefile init/Makefile doc/Makefile rules.d/Makefile)
+AC_CONFIG_FILES([Makefile src/Makefile src/tests/Makefile init/Makefile doc/Makefile rules.d/Makefile])
+AC_OUTPUT
 
 echo .
 echo "

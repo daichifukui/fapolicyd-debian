@@ -37,12 +37,18 @@ extern backend file_backend;
 #ifdef USE_RPM
 extern backend rpm_backend;
 #endif
+#ifdef USE_DEB
+extern backend deb_backend;
+#endif
 
 static backend* compiled[] =
 {
 	&file_backend,
 #ifdef USE_RPM
 	&rpm_backend,
+#endif
+#ifdef USE_DEB
+	&deb_backend,
 #endif
 	NULL,
 };
@@ -59,15 +65,15 @@ static int backend_push(const char *name)
 	}
 
 	if (index == -1) {
-		msg(LOG_INFO, "%s backend not supported, skipping!", name);
-		return 0;
+		msg(LOG_ERR, "%s backend not supported, aborting!", name);
+		return 1;
 	} else {
 		backend_entry *tmp = (backend_entry *)
 				malloc(sizeof(backend_entry));
 
 		if (!tmp) {
 			msg(LOG_ERR, "cannot allocate %s backend", name);
-			return 1;
+			return 2;
 		}
 
 		tmp->backend = compiled[index];

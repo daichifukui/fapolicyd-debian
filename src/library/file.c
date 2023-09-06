@@ -32,6 +32,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <openssl/sha.h>
+#include <openssl/md5.h>
 #include <magic.h>
 #include <libudev.h>
 #include <elf.h>
@@ -220,6 +221,9 @@ char *get_file_from_fd(int fd, pid_t pid, size_t blen, char *buf)
 	char procfd_path[32];
 	ssize_t path_len;
 
+	if (blen == 0)
+		return NULL;
+
 	snprintf(procfd_path, sizeof(procfd_path)-1,
 		"/proc/self/fd/%d", fd);
 	path_len = readlink(procfd_path, buf, blen - 1);
@@ -397,6 +401,9 @@ char *bytes2hex(char *final, const unsigned char *buf, unsigned int size)
 	char *ptr = final;
 	const char *hex = "0123456789abcdef";
 
+	if (final == NULL)
+		return final;
+
 	for (i=0; i<size; i++) {
 		*ptr++ = hex[(buf[i] & 0xF0)>>4]; /* Upper nibble */
 		*ptr++ = hex[buf[i] & 0x0F];      /* Lower nibble */
@@ -421,29 +428,44 @@ static ssize_t safe_read(int fd, char *buf, size_t size)
 
 /*
  * Given a fd, calculate the hash by accessing size bytes of the file.
+ * Calculate SHA256 by default or compute MD5.
  * Returns a char pointer of the hash which the caller must free.
  * If a size of 0 is passed, it will return a NULL pointer.
  * If there is an error with mmap, it will also return a NULL pointer.
  */
-static const char *degenerate_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-char *get_hash_from_fd2(int fd, size_t size)
+static const char *degenerate_hash_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+static const char *degenerate_hash_md5 = "d41d8cd98f00b204e9800998ecf8427e";
+char *get_hash_from_fd2(int fd, size_t size, const int is_sha)
 {
 	unsigned char *mapped;
 	char *digest = NULL;
 
-	if (size == 0)
-		return strdup(degenerate_hash);
+	if (size == 0) {
+		if (is_sha)
+			return strdup(degenerate_hash_sha);
+		return strdup(degenerate_hash_md5);
+	}
 
 	mapped = mmap(0, size, PROT_READ, MAP_PRIVATE|MAP_POPULATE, fd, 0);
 	if (mapped != MAP_FAILED) {
-		unsigned char hptr[40];
+		const int digest_length = is_sha ? SHA256_DIGEST_LENGTH : 16;
+		// Just use the larger one as buffer.
+		unsigned char hptr[SHA256_DIGEST_LENGTH];
 
-		SHA256(mapped, size, (unsigned char *)&hptr);
+		if (is_sha) {
+			SHA256(mapped, size, (unsigned char *)&hptr);
+		} else {
+#ifdef USE_DEB
+			MD5(mapped, size, (unsigned char *)&hptr);
+#else
+			;
+#endif
+		}
 		munmap(mapped, size);
 		digest = malloc((SHA256_LEN * 2) + 1);
 
 		// Convert to ASCII string
-		bytes2hex(digest, hptr, SHA256_LEN);
+		bytes2hex(digest, hptr, digest_length);
 	}
 	return digest;
 }
@@ -488,6 +510,9 @@ static Elf32_Ehdr *read_header32(int fd) MALLOCLIKE;
 static Elf32_Ehdr *read_header32(int fd)
 {
 	Elf32_Ehdr *ptr = malloc(sizeof(Elf32_Ehdr));
+	if (ptr == NULL)
+		return NULL;
+
 	memcpy(ptr->e_ident, e_ident, EI_NIDENT);
 	ssize_t rc = safe_read(fd, (char *)ptr + EI_NIDENT,
 				sizeof(Elf32_Ehdr) - EI_NIDENT);
@@ -502,6 +527,9 @@ static Elf64_Ehdr *read_header64(int fd) MALLOCLIKE;
 static Elf64_Ehdr *read_header64(int fd)
 {
 	Elf64_Ehdr *ptr = malloc(sizeof(Elf64_Ehdr));
+	if (ptr == NULL)
+		return NULL;
+
 	memcpy(ptr->e_ident, e_ident, EI_NIDENT);
 	ssize_t rc = safe_read(fd, (char *)ptr + EI_NIDENT,
 				sizeof(Elf64_Ehdr) - EI_NIDENT);

@@ -1,6 +1,6 @@
 /*
  * policy.h - Header file for policy.c
- * Copyright (c) 2016,2020 Red Hat
+ * Copyright (c) 2016,2020,2023 Red Hat
  * All Rights Reserved.
  *
  * This software may be freely redistributed and/or modified under the
@@ -56,21 +56,20 @@ typedef enum {
 	DENY_LOG = FAN_DENY | AUDIT | SYSLOG
 } decision_t;
 
-extern unsigned int debug;
-extern unsigned int permissive;
-
 int dec_name_to_val(const char *name);
-int load_config(const conf_t *config);
-int reload_config(const conf_t *config);
+int load_rules(const conf_t *config);
+int load_rule_file(void);
+int do_reload_rules(const conf_t *config);
+void set_reload_rules(void);
 decision_t process_event(event_t *e);
 void reply_event(int fd, const struct fanotify_event_metadata *metadata,
-		unsigned reply);
+		unsigned reply, event_t *e);
 void make_policy_decision(const struct fanotify_event_metadata *metadata,
 						int fd, uint64_t mask);
 unsigned long getAllowed(void);
 unsigned long getDenied(void);
 void policy_no_audit(void);
-void destroy_config(void);
+void destroy_rules(void);
 
 #endif
 

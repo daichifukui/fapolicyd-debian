@@ -1,6 +1,6 @@
 /*
  * policy.c - functions that encapsulate the notion of a policy
- * Copyright (c) 2016,2019-22 Red Hat
+ * Copyright (c) 2016,2019-23 Red Hat
  * All Rights Reserved.
  *
  * This software may be freely redistributed and/or modified under the
@@ -24,6 +24,7 @@
  */
 
 #include "config.h"
+#include <stdbool.h>
 #include <stdio.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -31,7 +32,10 @@
 #include <string.h>
 #include <limits.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 
+#include "database.h"
+#include "escape.h"
 #include "file.h"
 #include "rules.h"
 #include "policy.h"
@@ -43,11 +47,13 @@
 
 #define MAX_SYSLOG_FIELDS	21
 
-
 static llist rules;
 static unsigned long allowed = 0, denied = 0;
 static nvlist_t fields[MAX_SYSLOG_FIELDS];
 static unsigned int num_fields;
+
+extern volatile atomic_bool stop;
+volatile atomic_bool reload_rules = 0;
 
 static const nv_t table[] = {
 {       NO_OPINION, "no-opinion" },
@@ -63,6 +69,9 @@ static const nv_t table[] = {
 {       DENY_LOG, "deny_log" }
 };
 
+extern unsigned int debug_mode;
+extern unsigned int permissive;
+
 #define MAX_DECISIONS (sizeof(table)/sizeof(table[0]))
 
 // These are the constants for things not subj or obj
@@ -71,6 +80,16 @@ static const nv_t table[] = {
 #define F_PERM 32
 #define F_COLON 33
 
+#ifdef FAN_AUDIT_RULE_NUM
+struct fan_audit_response
+{
+	struct fanotify_response r;
+	struct fanotify_response_info_audit_rule a;
+};
+#endif
+
+#define WB_SIZE 512
+static char *working_buffer = NULL;
 
 // This function returns 1 on success and 0 on failure
 static int parsing_obj;
@@ -157,7 +176,6 @@ static int parse_syslog_format(const char *syslog_format)
 	return rc;
 }
 
-
 int dec_name_to_val(const char *name)
 {
         unsigned int i = 0;
@@ -168,7 +186,6 @@ int dec_name_to_val(const char *name)
         }
         return -1;
 }
-
 
 static const char *dec_val_to_name(unsigned int v)
 {
@@ -181,17 +198,10 @@ static const char *dec_val_to_name(unsigned int v)
         return NULL;
 }
 
-// Returns 0 on success and 1 on error
-int load_config(const conf_t *config)
+static FILE *open_file(void)
 {
-	int fd, rc, lineno = 1;
+	int fd;
 	FILE *f;
-	char *line = NULL;
-	size_t len = 0;
-
-	if (rules_create(&rules))
-		return 1;
-
 	// Now open the file and load them one by one. We default to
 	// opening the old file first in case there are both
 	fd = open(OLD_RULES_FILE, O_NOFOLLOW|O_RDONLY);
@@ -201,7 +211,7 @@ int load_config(const conf_t *config)
 		if (fd < 0) {
 			msg(LOG_ERR, "Error opening rules file (%s)",
 				strerror(errno));
-			return 1;
+			return NULL;
 		}
 	}
 
@@ -209,8 +219,21 @@ int load_config(const conf_t *config)
 	if (f == NULL) {
 		msg(LOG_ERR, "Error - fdopen failed (%s)",
 			strerror(errno));
-		return 1;
 	}
+
+	return f;
+}
+
+// Returns 0 on success and 1 on error
+static int _load_rules(const conf_t *_config, FILE *f)
+{
+	int rc, lineno = 1;
+	char *line = NULL;
+	size_t len = 0;
+
+	if (rules_create(&rules))
+		return 1;
+
 
 	msg(LOG_DEBUG, "Loading rule file:");
 
@@ -222,13 +245,11 @@ int load_config(const conf_t *config)
 		rc = rules_append(&rules, line, lineno);
 		if (rc) {
 			free(line);
-			fclose(f);
 			return 1;
 		}
 		lineno++;
 	}
 	free(line);
-	fclose(f);
 
 	rules_regen_sets(&rules);
 
@@ -239,18 +260,75 @@ int load_config(const conf_t *config)
 		msg(LOG_DEBUG, "Loaded %u rules", rules.cnt);
 	}
 
-	rc = parse_syslog_format(config->syslog_format);
+	rc = parse_syslog_format(_config->syslog_format);
 	if (!rc || num_fields == 0)
 		return 1;
 
 	return 0;
 }
 
-
-int reload_config(const conf_t *config)
+int load_rules(const conf_t *_config)
 {
-	destroy_config();
-	return load_config(config);
+	if (init_attr_sets())
+		return 1;
+
+	FILE * f = open_file();
+	if (f == NULL)
+		return 1;
+
+	int res = _load_rules(_config, f);
+	fclose(f);
+	return res;
+}
+
+void destroy_rules(void)
+{
+	unsigned int i = 0;
+
+	rules_clear(&rules);
+
+	while (i < num_fields) {
+		free((void *)fields[i].name);
+		i++;
+	}
+
+	destroy_attr_sets();
+	if (stop)
+		free(working_buffer);
+}
+
+void set_reload_rules(void)
+{
+	reload_rules = true;
+}
+
+static FILE * ff = NULL;
+int load_rule_file(void)
+{
+	if (ff) {
+		fclose(ff);
+		ff = NULL;
+	}
+
+	ff = open_file();
+	if (ff == NULL)
+		return 1;
+
+	return 0;
+}
+
+int do_reload_rules(const conf_t *_config)
+{
+	destroy_rules();
+
+	if (init_attr_sets())
+		return 1;
+
+	_load_rules(_config, ff);
+
+	fclose(ff);
+	ff = NULL;
+	return 0;
 }
 
 static char *format_value(int item, unsigned int num, decision_t results,
@@ -284,8 +362,16 @@ static char *format_value(int item, unsigned int num, decision_t results,
 	} else if (item >= OBJ_START) {
 		object_attr_t *obj = get_obj_attr(e, item);
 		if (item != OBJ_TRUST) {
-			if (asprintf(&out, "%s", obj ? obj->o : "?") < 0)
+			char * str = obj ? obj->o : "?";
+			size_t need_escape = check_escape_shell(str);
+
+			if (need_escape)
+				// need_escape contains potential size of escaped string
+				str = escape_shell(str, need_escape);
+
+			if (asprintf(&out, "%s", str ? str : "??") < 0)
 				out = NULL;
+
 		} else {
 		    if (asprintf(&out, "%d", obj ? (obj->val ? 1 : 0) : 9) < 0)
 				out = NULL;
@@ -296,8 +382,16 @@ static char *format_value(int item, unsigned int num, decision_t results,
 			if (asprintf(&out, "%d", subj ? subj->val : -2) < 0)
 				out = NULL;
 		} else if (item >= COMM) {
-			if (asprintf(&out, "%s", subj ? subj->str : "?") < 0)
+			char * str = subj ? subj->str : "?";
+			size_t need_escape = check_escape_shell(str);
+
+			if (need_escape)
+				// need_escape contains potential size of escaped string
+				str = escape_shell(str, need_escape);
+
+			if (asprintf(&out, "%s", str ? str : "??") < 0)
 				out = NULL;
+
 		} else { // GID
 			out = malloc(16*12); // gid's are limited to 16
 			if (out && subj->set) {
@@ -343,8 +437,6 @@ static void *fmemccpy(void* restrict dst, const void* restrict src, ssize_t n)
 }
 
 
-#define WB_SIZE 512
-static char *working_buffer = NULL;
 static void log_it2(unsigned int num, decision_t results, event_t *e)
 {
 	int mode = results & SYSLOG ? LOG_INFO : LOG_DEBUG;
@@ -394,7 +486,7 @@ decision_t process_event(event_t *e)
 	lnode *r = rules_get_cur(&rules);
 	int cnt = 0;
 	while (r) {
-	  //msg(LOG_INFO, "process_event: rule %d", cnt);
+		//msg(LOG_INFO, "process_event: rule %d", cnt);
 		results = rule_evaluate(r, e);
 		// If a rule has an opinion, stop and use it
 		if (results != NO_OPINION)
@@ -404,9 +496,13 @@ decision_t process_event(event_t *e)
 	}
 
 	// Output some information if debugging on or syslogging requested
-	if ( (results & SYSLOG) || (debug == 1) ||
-	     (debug > 1 && (results & DENY)) )
+	if ( (results & SYSLOG) || (debug_mode == 1) ||
+	     (debug_mode > 1 && (results & DENY)) )
 		log_it2(r ? r->num : 0xFFFFFFFF, results, e);
+
+	// Record which rule (rules are 1 based when listed by the cli tool)
+	if (r)
+		e->num = r->num + 1;
 
 	// If we are not in permissive mode, return any decision
 	if (results != NO_OPINION)
@@ -415,14 +511,70 @@ decision_t process_event(event_t *e)
 	return ALLOW;
 }
 
-void reply_event(int fd, const struct fanotify_event_metadata *metadata,
-		unsigned reply)
+#ifdef FAN_AUDIT_RULE_NUM
+static int test_info_api(int fd)
 {
+	int rc;
+	struct fan_audit_response f;
+
+	f.r.fd = FAN_NOFD;
+	f.r.response = FAN_DENY | FAN_INFO;
+	f.a.hdr.type = FAN_RESPONSE_INFO_AUDIT_RULE;
+	f.a.hdr.pad = 0;
+	f.a.hdr.len = sizeof(struct fanotify_response_info_audit_rule);
+	f.a.rule_number = 0;
+	f.a.subj_trust = 2;
+	f.a.obj_trust = 2;
+	rc = write(fd, &f, sizeof(struct fan_audit_response));
+	msg(LOG_DEBUG, "Rule number API supported %s", rc < 0 ? "no" : "yes");
+	if (rc < 0)
+		return 0;
+	else
+		return 1;
+}
+#endif
+
+void reply_event(int fd, const struct fanotify_event_metadata *metadata,
+		unsigned reply, event_t *e)
+{
+	close(metadata->fd);
+#ifdef FAN_AUDIT_RULE_NUM
+	static int use_new = 2;
+	if (use_new == 2)
+		use_new = test_info_api(fd);
+	if (reply & FAN_AUDIT && use_new) {
+		struct fan_audit_response f;
+		subject_attr_t *sn;
+		object_attr_t *obj;
+
+		f.r.fd = metadata->fd;
+		f.r.response = reply | FAN_INFO;
+		f.a.hdr.type = FAN_RESPONSE_INFO_AUDIT_RULE;
+		f.a.hdr.pad = 0;
+		f.a.hdr.len = sizeof(struct fanotify_response_info_audit_rule);
+		if (e)
+			f.a.rule_number = e->num;
+		else
+			f.a.rule_number = 0;
+
+		// Subj trust is rare. See if we have it.
+		if (e && (sn = subject_access(e->s, SUBJ_TRUST))) {
+			f.a.subj_trust = sn->val;
+		} else
+			f.a.subj_trust = 2;
+		// All objects have a trust value
+		if (e && (obj = get_obj_attr(e, OBJ_TRUST))) {
+			f.a.obj_trust = obj->val;
+		} else
+			f.a.obj_trust = 2;
+		write(fd, &f, sizeof(struct fan_audit_response));
+		return;
+	}
+#endif
 	struct fanotify_response response;
 
 	response.fd = metadata->fd;
 	response.response = reply;
-	close(metadata->fd);
 	write(fd, &response, sizeof(struct fanotify_response));
 }
 
@@ -435,8 +587,11 @@ void make_policy_decision(const struct fanotify_event_metadata *metadata,
 
 	if (new_event(metadata, &e))
 		decision = FAN_DENY;
-	else
+	else {
+		lock_rule();
 		decision = process_event(&e);
+		unlock_rule();
+	}
 
 	if ((decision & DENY) == DENY)
 		denied++;
@@ -445,15 +600,17 @@ void make_policy_decision(const struct fanotify_event_metadata *metadata,
 
 	if (metadata->mask & mask) {
 		// if in debug mode, do not allow audit events
-		if (debug)
+		if (debug_mode)
 			decision &= ~AUDIT;
 
 		// If permissive, always allow and honor the audit bit
 		// if not in debug mode
 		if (permissive)
-			reply_event(fd, metadata,FAN_ALLOW |(decision & AUDIT));
+			reply_event(fd, metadata,FAN_ALLOW | (decision & AUDIT),
+					&e);
 		else
-			reply_event(fd, metadata, decision & FAN_RESPONSE_MASK);
+			reply_event(fd, metadata, decision & FAN_RESPONSE_MASK,
+					&e);
 	}
 }
 
@@ -474,18 +631,3 @@ void policy_no_audit(void)
 {
 	rules_unsupport_audit(&rules);
 }
-
-
-void destroy_config(void)
-{
-	unsigned int i = 0;
-
-	free(working_buffer);
-	rules_clear(&rules);
-
-	while (i < num_fields) {
-		free((void *)fields[i].name);
-		i++;
-	}
-}
-
