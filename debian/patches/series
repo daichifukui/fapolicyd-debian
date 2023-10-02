@@ -6,3 +6,4 @@
 0006-Fix-spelling-errors.patch
 0007-Install-service-file-to-usr-lib-systemd.patch
 0008-Fix-FTBFS-cant-build-package-when-user.patch
+0009-fapolicyd.conf-Drop-rpmdb-from-trust-variable.patch

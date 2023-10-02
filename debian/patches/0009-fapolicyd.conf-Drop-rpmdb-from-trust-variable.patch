@@ -1,0 +1,31 @@
+From b77267ce5f48db8322787217620de1d41afe40a6 Mon Sep 17 00:00:00 2001
+From: Nobuhiro Iwamatsu <iwamatsu@nigauri.org>
+Date: Mon, 2 Oct 2023 09:08:40 +0900
+Subject: [PATCH] fapolicyd.conf: Drop rpmdb from trust variable
+
+Rpmdb is not used because RPM is basically used in Debian.
+So delete rpmdb from the default settings, and set debdb instead of.
+
+Signed-off-by: Nobuhiro Iwamatsu <iwamatsu@nigauri.org>
+Forwarded: not-needed
+Author: Nobuhiro Iwamatsu <iwamatsu@debian.org>
+---
+ init/fapolicyd.conf | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/init/fapolicyd.conf b/init/fapolicyd.conf
+index 933595e..eebe09c 100644
+--- a/init/fapolicyd.conf
++++ b/init/fapolicyd.conf
+@@ -14,7 +14,7 @@ db_max_size = 50
+ subj_cache_size = 1549
+ obj_cache_size = 8191
+ watch_fs = ext2,ext3,ext4,tmpfs,xfs,vfat,iso9660,btrfs
+-trust = rpmdb,file
++trust = debdb
+ integrity = none
+ syslog_format = rule,dec,perm,auid,pid,exe,:,path,ftype,trust
+ rpm_sha256_only = 0
+-- 
+2.40.1
+
