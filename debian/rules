@@ -18,7 +18,9 @@ LD_SO_PATH := $(shell readelf -e /usr/bin/dash | grep Requesting | sed 's/.$$//'
 
 override_dh_auto_configure:
 	dh_auto_configure -- \
-		--without-rpm --with-audit \
+		--without-rpm \
+		--with-deb \
+		--with-audit \
 		--with-systemdsystemunitdir=/lib/systemd/system
 
 override_dh_install:
