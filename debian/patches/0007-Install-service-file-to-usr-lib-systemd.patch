@@ -1,20 +1,18 @@
-From de3bc36a4a93ff472dd3c2261c7f380c95328149 Mon Sep 17 00:00:00 2001
-From: Nobuhiro Iwamatsu <iwamatsu@nigauri.org>
-Date: Sun, 16 Apr 2023 19:24:04 +0900
-Subject: [PATCH] Install service file to /usr/lib/systemd/
+commit e1b8bfad1f1e3a361e1015a9006e273e2f74c724
+Author: Nobuhiro Iwamatsu <iwamatsu@nigauri.org>
+Date:   Mon Oct 2 09:22:24 2023 +0900
 
-Signed-off-by: Nobuhiro Iwamatsu <iwamatsu@nigauri.org>
----
- configure.ac | 10 +++++++---
- 1 file changed, 7 insertions(+), 3 deletions(-)
+    Install service file to /usr/lib/systemd/
+    
+    Signed-off-by: Nobuhiro Iwamatsu <iwamatsu@nigauri.org>
 
 diff --git a/configure.ac b/configure.ac
-index fd101c9..1d9bd26 100644
+index c19935f..e477628 100644
 --- a/configure.ac
 +++ b/configure.ac
-@@ -70,9 +70,13 @@ if test x$use_rpm = xyes ; then
+@@ -86,9 +86,13 @@ if test x$use_deb = xyes ; then
  fi
- AM_CONDITIONAL(WITH_RPM, test x$use_rpm = xyes)
+ AM_CONDITIONAL(WITH_DEB, test x$use_deb = xyes)
  
 -dnl FIXME some day pass this on the command line
 -def_systemdsystemunitdir=${prefix}/lib/systemd/system
@@ -29,6 +27,3 @@ index fd101c9..1d9bd26 100644
  
  echo .
  echo Checking for required header files
--- 
-2.36.1
-
