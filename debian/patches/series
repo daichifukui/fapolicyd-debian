@@ -1,9 +1,3 @@
-0001-Get-bash-path-with-command.patch
-0002-doc-Fix-section-number.patch
-0003-Add-size-check-that-can-be-obtained-with-get_pages_i.patch
-0004-Move-manpage-for-fapolicyd-cli-from-section-1-to-8.patch
-0005-Remove-the-man1-file-entry.patch
-0006-Fix-spelling-errors.patch
 0007-Install-service-file-to-usr-lib-systemd.patch
 0008-Fix-FTBFS-cant-build-package-when-user.patch
 0009-fapolicyd.conf-Drop-rpmdb-from-trust-variable.patch
