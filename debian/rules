@@ -34,10 +34,6 @@ override_dh_install:
 
 	dh_install
 
-	# copy rules
-	cp $(CURDIR)/debian/fapolicyd/usr/share/fapolicyd/sample-rules/90-deny-execute.rules \
-		$(CURDIR)/debian/fapolicyd/etc/fapolicyd/rules.d/.
-
 	rm -rf $(CURDIR)/debian/fapolicyd/usr/lib/*/*.la
 	rm -rf $(CURDIR)/debian/fapolicyd/usr/lib/*/*.a
 	rm -rf $(CURDIR)/debian/fapolicyd/etc/bash_completion.d
