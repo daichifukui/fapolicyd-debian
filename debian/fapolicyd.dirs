@@ -1,3 +1,5 @@
 var/lib/fapolicyd
-etc/fapolicyd/rules.d/
+# empty
+# etc/fapolicyd/rules.d
+etc/fapolicyd/trust.d
 usr/lib/tmpfiles.d/
