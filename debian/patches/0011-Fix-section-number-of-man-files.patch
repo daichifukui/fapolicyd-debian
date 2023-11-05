@@ -1,0 +1,34 @@
+From a60070223747dde135e26b513f012b670285e91d Mon Sep 17 00:00:00 2001
+From: Nobuhiro Iwamatsu <iwamatsu@nigauri.org>
+Date: Mon, 6 Nov 2023 08:45:27 +0900
+Subject: [PATCH] Fix section number of man files
+
+Signed-off-by: Nobuhiro Iwamatsu <iwamatsu@nigauri.org>
+---
+ doc/fapolicyd-filter.conf.5 | 2 +-
+ doc/rpm-filter.conf.5       | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/doc/fapolicyd-filter.conf.5 b/doc/fapolicyd-filter.conf.5
+index c4f960d..a0f4551 100644
+--- a/doc/fapolicyd-filter.conf.5
++++ b/doc/fapolicyd-filter.conf.5
+@@ -1,4 +1,4 @@
+-.TH FAPOLICYD_FILTER.CONF: "15" "June 2023" "Red Hat" "System Administration Utilities"
++.TH FAPOLICYD_FILTER.CONF: "5" "June 2023" "Red Hat" "System Administration Utilities"
+ .SH NAME
+ fapolicyd-filter.conf \- fapolicyd filter configuration file
+ .SH DESCRIPTION
+diff --git a/doc/rpm-filter.conf.5 b/doc/rpm-filter.conf.5
+index 5fe6fad..fc80afe 100644
+--- a/doc/rpm-filter.conf.5
++++ b/doc/rpm-filter.conf.5
+@@ -1,4 +1,4 @@
+-.TH FAPOLICYD.FILTER: "26" "April 2023" "Red Hat" "System Administration Utilities"
++.TH FAPOLICYD.FILTER: "5" "April 2023" "Red Hat" "System Administration Utilities"
+ .SH NAME
+ fapolicyd-filter.conf \- fapolicyd filter configuration file
+ .SH DESCRIPTION
+-- 
+2.42.0
+
