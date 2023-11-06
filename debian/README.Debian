@@ -1,22 +1,42 @@
-FAPOLICYD SETTINGS
+====================
+fapolicyd for Debian
+====================
 
-When fapolicyd starts up and for the first time, there is no database, so the
-following warning is output.
+The fapolicyd is a package that affects the installed OS.
+If user do not set it correctly, user will not be able to operate the OS.
+Therefore, Debian packages disable starting the fapolicyd daemon by default.
+The steps to get it working are listed below.
+
+
+Rule files for fapolicyd
+=========================
+Rules controlled by fapolicyd are stored in /etc/fapolicyd/rules.d/. Sample
+rule files are located in the /usr/share/fapolicyd/sample-rules directory.
+See man(5) fapolicyd.rules for details.
+
+
+Setting rules and test
+======================
+
+You can copy and test the rules file using the following steps:
 
 ```
-$ sudo systemctl status fapolicyd
-
-[snip]
-
-Jan 03 08:46:21 f84211647eba fapolicyd[127]: Permission denied
-Jan 03 08:46:21 f84211647eba fapolicyd[127]: open_dbi:Permission denied
-Jan 03 08:46:21 f84211647eba fapolicyd[127]: The size obtained by get_pages_in_use() was 0.
-Jan 03 08:46:21 f84211647eba fapolicyd[127]: Starting to listen for events
+$ sudo mkdir /etc/fapolicyd.d/rules.d
+$ sudo cp /usr/share/fapolicyd/sample-rules/*.rules /etc/fapolicyd/rules.d/.
+$ sudo fagenrules
+$ sudo fapolicyd --permissive --debug
 ```
 
-Execute 'fapolicyd-cli --update' and update the database.
+Please check to README.md for test details.
+
+Setting systemd service for starting
+====================================
+
+If the test is successful, configure fapolicyd to start as follows:
+
 ```
-$ sudo fapolicyd-cli --update
+$sudo systemctl enable fapolicyd
+$sudo systemctl start fapolicyd
 ```
 
- -- Nobuhiro Iwamatsu <iwamatsu@debian.org>  Tue, 03 Jan 2023 18:16:32 +0900
+-- Nobuhiro Iwamatsu <iwamatsu@debian.org>  Mon, 06 Nov 2023 08:41:54 +0900
