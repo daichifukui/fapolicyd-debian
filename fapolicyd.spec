@@ -1,14 +1,14 @@
 Summary: Application Whitelisting Daemon
 Name: fapolicyd
-Version: 1.3.2
+Version: 1.3.3
 Release: 1%{?dist}
 License: GPL-3.0-or-later
 URL: http://people.redhat.com/sgrubb/fapolicyd
 Source0: https://people.redhat.com/sgrubb/fapolicyd/%{name}-%{version}.tar.gz
 #ELN %global selinuxtype targeted
 #ELN %global moduletype contrib
-#ELN %define semodule_version 0.6
-#ELN Source1: https://github.com/linux-application-whitelisting/%{name}-selinux/archive/refs/tags/v%{semodule_version}.tar.gz#/%{name}-selinux-%{semodule_version}.tar.gz
+#ELN %define semodule_version master
+#ELN Source1: https://github.com/linux-application-whitelisting/%{name}-selinux/archive/refs/heads/%{semodule_version}.tar.gz#/%{name}-selinux-%{semodule_version}.tar.gz
 #ELN # we bundle uthash for rhel9
 #ELN Source2: https://github.com/troydhanson/uthash/archive/refs/tags/v2.3.0.tar.gz#/uthash-2.3.0.tar.gz
 BuildRequires: gcc
@@ -249,5 +249,5 @@ fi
 #ELN %selinux_relabel_post -s %{selinuxtype}
 
 %changelog
-* Thu Jul 10 Steve Grubb <sgrubb@redhat.com> 1.3.2-1
+* Mon Jul 10 2023 Steve Grubb <sgrubb@redhat.com> 1.3.3-1
 - New release

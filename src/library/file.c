@@ -1,6 +1,6 @@
 /*
  * file.c - functions for accessing attributes of files
- * Copyright (c) 2016,2018-22 Red Hat Inc.
+ * Copyright (c) 2016,2018-23 Red Hat Inc.
  * All Rights Reserved.
  *
  * This software may be freely redistributed and/or modified under the
@@ -52,6 +52,14 @@ static struct udev *udev;
 magic_t magic_cookie;
 struct cache { dev_t device; const char *devname; };
 static struct cache c = { 0, NULL };
+
+// Local declarations
+static ssize_t safe_read(int fd, char *buf, size_t size)
+				__attr_access ((__write_only__, 2, 3));
+static char *get_program_cwd_from_pid(pid_t pid, size_t blen, char *buf)
+				__attr_access ((__write_only__, 3, 2));
+static void resolve_path(const char *pcwd, char *path, size_t len)
+				__attr_access ((__write_only__, 2, 3));
 
 // readelf -l path-to-app | grep 'Requesting' | cut -d':' -f2 | tr -d ' ]';
 static const char *interpreters[] = {
@@ -379,7 +387,6 @@ char *get_file_type_from_fd(int fd, const struct file_info *i, const char *path,
 
 	// Do the normal classification
 	ptr = magic_descriptor(magic_cookie, fd);
-	rewind_fd(fd);
 	if (ptr) {
 		char *str;
 		strncpy(buf, ptr, blen-1);
@@ -506,36 +513,24 @@ static int read_preliminary_header(int fd)
 }
 
 
-static Elf32_Ehdr *read_header32(int fd) MALLOCLIKE;
-static Elf32_Ehdr *read_header32(int fd)
+static Elf32_Ehdr *read_header32(int fd, Elf32_Ehdr *ptr)
 {
-	Elf32_Ehdr *ptr = malloc(sizeof(Elf32_Ehdr));
-	if (ptr == NULL)
-		return NULL;
-
 	memcpy(ptr->e_ident, e_ident, EI_NIDENT);
 	ssize_t rc = safe_read(fd, (char *)ptr + EI_NIDENT,
 				sizeof(Elf32_Ehdr) - EI_NIDENT);
 	if (rc == (sizeof(Elf32_Ehdr) - EI_NIDENT))
 		return ptr;
-	free(ptr);
 	return NULL;
 }
 
 
-static Elf64_Ehdr *read_header64(int fd) MALLOCLIKE;
-static Elf64_Ehdr *read_header64(int fd)
+static Elf64_Ehdr *read_header64(int fd, Elf64_Ehdr *ptr)
 {
-	Elf64_Ehdr *ptr = malloc(sizeof(Elf64_Ehdr));
-	if (ptr == NULL)
-		return NULL;
-
 	memcpy(ptr->e_ident, e_ident, EI_NIDENT);
 	ssize_t rc = safe_read(fd, (char *)ptr + EI_NIDENT,
 				sizeof(Elf64_Ehdr) - EI_NIDENT);
 	if (rc == (sizeof(Elf64_Ehdr) - EI_NIDENT))
 		return ptr;
-	free(ptr);
 	return NULL;
 }
 
@@ -572,8 +567,9 @@ uint32_t gather_elf(int fd, off_t size)
 	if (e_ident[EI_CLASS] == ELFCLASS32) {
 		unsigned i, type;
 		Elf32_Phdr *ph_tbl = NULL;
+		Elf32_Ehdr hdr_buf;
 
-		Elf32_Ehdr *hdr = read_header32(fd);
+		Elf32_Ehdr *hdr = read_header32(fd, &hdr_buf);
 		if (hdr == NULL) {
 			info |= HAS_ERROR;
 			goto rewind_out;
@@ -600,12 +596,10 @@ uint32_t gather_elf(int fd, off_t size)
 		if ((unsigned)hdr->e_phentsize != sizeof(Elf32_Phdr) ||
 		    (unsigned)hdr->e_phnum == 0) {
 			info |= HAS_ERROR;
-			free(hdr);
 			goto rewind_out;
 		}
 		if (sz > ((unsigned long)size - sizeof(Elf32_Ehdr))) {
 			info |= HAS_ERROR;
-			free(hdr);
 			goto rewind_out;
 		}
 		ph_tbl = malloc(sz);
@@ -724,12 +718,12 @@ err_out32:
 done32:
 		free(ph_tbl);
 done32_obj:
-		free(hdr);
 	} else if (e_ident[EI_CLASS] == ELFCLASS64) {
 		unsigned i, type;
 		Elf64_Phdr *ph_tbl;
+		Elf64_Ehdr hdr_buf;
 
-		Elf64_Ehdr *hdr = read_header64(fd);
+		Elf64_Ehdr *hdr = read_header64(fd, &hdr_buf);
 		if (hdr == NULL) {
 			info |= HAS_ERROR;
 			goto rewind_out;
@@ -756,12 +750,10 @@ done32_obj:
 		if ((unsigned)hdr->e_phentsize != sizeof(Elf64_Phdr) ||
 		    (unsigned)hdr->e_phnum == 0) {
 			info |= HAS_ERROR;
-			free(hdr);
 			goto rewind_out;
 		}
 		if (sz > ((unsigned long)size - sizeof(Elf64_Ehdr))) {
 			info |= HAS_ERROR;
-			free(hdr);
 			goto rewind_out;
 		}
 		ph_tbl = malloc(sz);
@@ -877,7 +869,6 @@ err_out64:
 done64:
 		free(ph_tbl);
 done64_obj:
-		free(hdr);
 	} else // Invalid ELF class
 		info |= HAS_ERROR;
 rewind_out:

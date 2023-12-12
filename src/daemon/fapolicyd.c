@@ -23,6 +23,8 @@
  *   Radovan Sroka <rsroka@redhat.com>
  */
 
+#define _GNU_SOURCE	   /* gettid() in unistd.h */
+
 #include "config.h"
 #include <stdio.h>
 #include <poll.h>
@@ -41,6 +43,7 @@
 #include <seccomp.h>
 #include <stdatomic.h>
 #include <limits.h>        /* PATH_MAX */
+#include <locale.h>
 #include "notify.h"
 #include "policy.h"
 #include "event.h"
@@ -75,6 +78,9 @@ typedef struct fs_data {
         const char *fs_name;
 } fs_data_t;
 static struct fs_avl filesystems;
+
+// List of mounts being watched
+static mlist *m = NULL;
 
 static void usage(void) NORETURN;
 
@@ -204,11 +210,22 @@ static void term_handler(int sig)
 }
 
 
-static void segv_handler(int signum)
+static void coredump_handler(int sig)
 {
-	unlink_fifo();
-	signal(signum, SIG_DFL);
-	kill(getpid(), signum);
+	if (getpid() == gettid()) {
+		unmark_fanotify_and_close_fd(m);
+		unlink_fifo();
+		signal(sig, SIG_DFL);
+		kill(getpid(), sig);
+	} else {
+		/*
+		 * Fatal signals are usually delivered to the thread generating
+		 * them, if this is not main thread, raised the signal again to
+		 * handle it there, then wait forever to die.
+		 */
+		kill(getpid(), sig);
+		for (;;) pause();
+	}
 }
 
 
@@ -331,7 +348,6 @@ static int check_mount_entry(const char *point, const char *type)
 }
 
 
-static mlist *m = NULL;
 static void handle_mounts(int fd)
 {
 	char buf[PATH_MAX * 2], device[1025], point[4097];
@@ -348,8 +364,9 @@ static void handle_mounts(int fd)
 	fd_fgets_rewind();
 	mlist_mark_all_deleted(m);
 	do {
+		int rc = fd_fgets(buf, sizeof(buf), fd);
 		// Get a line
-		if (fd_fgets(buf, sizeof(buf), fd)) {
+		if (rc > 0) {
 			// Parse it
 			sscanf(buf, "%1024s %4096s %31s %127s %d %d\n",
 			    device, point, type, mntops, &fs_req, &fs_passno);
@@ -364,7 +381,8 @@ static void handle_mounts(int fd)
 				} else
 					mlist_append(m, point);
 			}
-		}
+		} else if (rc < 0) // Some kind of error - stop
+			break;
 	} while (!fd_fgets_eof());
 
 	// update marks
@@ -450,6 +468,8 @@ int main(int argc, const char *argv[])
 	struct sigaction sa;
 	struct rlimit limit;
 
+	char *locale = setlocale(LC_TIME, "");
+
 	if (argc > 1 && strcmp(argv[1], "--help") == 0)
 		usage();
 	set_message_mode(MSG_STDERR, debug_mode);
@@ -503,8 +523,18 @@ int main(int argc, const char *argv[])
 	sigemptyset(&sa.sa_mask);
 	sa.sa_handler = hup_handler;
 	sigaction(SIGHUP, &sa, NULL);
-	sa.sa_handler = segv_handler;
+	sa.sa_handler = coredump_handler;
 	sigaction(SIGSEGV, &sa, NULL);
+	sigaction(SIGABRT, &sa, NULL);
+	sigaction(SIGBUS, &sa, NULL);
+	sigaction(SIGFPE, &sa, NULL);
+	sigaction(SIGILL, &sa, NULL);
+	sigaction(SIGSYS, &sa, NULL);
+	sigaction(SIGTRAP, &sa, NULL);
+	sigaction(SIGXCPU, &sa, NULL);
+	sigaction(SIGXFSZ, &sa, NULL);
+	sigaction(SIGQUIT, &sa, NULL);
+
 	sa.sa_handler = usr1_handler;
 	sigaction(SIGUSR1, &sa, NULL);
 	/* These need to be last since they are used later */
@@ -676,4 +706,3 @@ int main(int argc, const char *argv[])
 
 	return 0;
 }
-

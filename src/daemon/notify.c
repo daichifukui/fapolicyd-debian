@@ -121,20 +121,20 @@ int init_fanotify(const conf_t *conf, mlist *m)
 
 	mask = FAN_OPEN_PERM | FAN_OPEN_EXEC_PERM;
 
+#if defined HAVE_DECL_FAN_MARK_FILESYSTEM && HAVE_DECL_FAN_MARK_FILESYSTEM != 0
+	if (conf->allow_filesystem_mark)
+		mark_flag = FAN_MARK_FILESYSTEM;
+	else
+		mark_flag = FAN_MARK_MOUNT;
+#else
+	if (conf->allow_filesystem_mark)
+		msg(LOG_ERR,
+	    "allow_filesystem_mark is unsupported for this kernel - ignoring");
+	mark_flag = FAN_MARK_MOUNT;
+#endif
 	// Iterate through the mount points and add a mark
 	path = mlist_first(m);
 	while (path) {
-#if defined HAVE_DECL_FAN_MARK_FILESYSTEM && HAVE_DECL_FAN_MARK_FILESYSTEM != 0
-		if (conf->allow_filesystem_mark)
-		    mark_flag = FAN_MARK_FILESYSTEM;
-		else
-		    mark_flag = FAN_MARK_MOUNT;
-#else
-		if (conf->allow_filesystem_mark)
-			msg(LOG_ERR,
-	    "allow_filesystem_mark is unsupported for this kernel - ignoring");
-		mark_flag = FAN_MARK_MOUNT;
-#endif
 retry_mark:
 		if (fanotify_mark(fd, FAN_MARK_ADD | mark_flag,
 				  mask, -1, path) == -1) {
@@ -167,37 +167,48 @@ void fanotify_update(mlist *m)
 	if (fd < 0)
 		return;
 
-	mnode *prev = m->head;
-	mlist_first(m);
-	while (m->cur) {
-		if (m->cur->status == ADD) {
+	if (m->head == NULL)
+		return;
+
+	mnode *cur = m->head, *prev = NULL, *temp;
+
+	while (cur) {
+		if (cur->status == ADD) {
 			// We will trust that the mask was set correctly
 			if (fanotify_mark(fd, FAN_MARK_ADD | mark_flag,
-					mask, -1, m->cur->path) == -1) {
+					mask, -1, cur->path) == -1) {
 				msg(LOG_ERR,
 				    "Error (%s) adding fanotify mark for %s",
-					strerror(errno), m->cur->path);
+					strerror(errno), cur->path);
 			} else {
 				msg(LOG_DEBUG, "Added %s mount point",
-					m->cur->path);
+					cur->path);
 			}
 		}
 
 		// Now remove the deleted mount point
-		if (m->cur->status == DELETE) {
-			msg(LOG_DEBUG, "Deleted %s mount point", m->cur->path);
-			prev->next = m->cur->next;
-			free((void *)m->cur->path);
-			free((void *)m->cur);
-			m->cur = prev->next;
+		if (cur->status == DELETE) {
+			msg(LOG_DEBUG, "Deleted %s mount point", cur->path);
+			temp = cur->next;
+
+			if (cur == m->head)
+				m->head = temp;
+			else
+				prev->next = temp;
+
+			free((void *)cur->path);
+			free((void *)cur);
+
+			cur = temp;
 		} else {
-			prev = m->cur;
-			mlist_next(m);
+			prev = cur;
+			cur = cur->next;
 		}
 	}
+	m->cur = m->head;  // Leave cur pointing to something valid
 }
 
-void shutdown_fanotify(mlist *m)
+void unmark_fanotify_and_close_fd(mlist *m)
 {
 	const char *path = mlist_first(m);
 
@@ -210,6 +221,13 @@ void shutdown_fanotify(mlist *m)
 		path = mlist_next(m);
 	}
 
+	close(fd);
+}
+
+void shutdown_fanotify(mlist *m)
+{
+	unmark_fanotify_and_close_fd(m);
+
 	// End the thread
 	pthread_cond_signal(&do_decision);
 	pthread_join(decision_thread, NULL);
@@ -220,7 +238,6 @@ void shutdown_fanotify(mlist *m)
 
 	// Clean up
 	q_close(q);
-	close(fd);
 
 	// Report results
 	msg(LOG_DEBUG, "Allowed accesses: %lu", getAllowed());
@@ -256,13 +273,13 @@ static void *deadmans_switch_thread_main(void *arg)
 {
 	sigset_t sigs;
 
-	/* This is a worker thread. Don't handle signals. */
+	/* This is a worker thread. Don't handle external signals. */
 	sigemptyset(&sigs);
 	sigaddset(&sigs, SIGTERM);
 	sigaddset(&sigs, SIGHUP);
 	sigaddset(&sigs, SIGUSR1);
 	sigaddset(&sigs, SIGINT);
-	sigaddset(&sigs, SIGSEGV);
+	sigaddset(&sigs, SIGQUIT);
 	pthread_sigmask(SIG_SETMASK, &sigs, NULL);
 
 	do {
@@ -284,13 +301,13 @@ static void *decision_thread_main(void *arg)
 {
 	sigset_t sigs;
 
-	/* This is a worker thread. Don't handle signals. */
+	/* This is a worker thread. Don't handle external signals. */
 	sigemptyset(&sigs);
 	sigaddset(&sigs, SIGTERM);
 	sigaddset(&sigs, SIGHUP);
 	sigaddset(&sigs, SIGUSR1);
 	sigaddset(&sigs, SIGINT);
-	sigaddset(&sigs, SIGSEGV);
+	sigaddset(&sigs, SIGQUIT);
 	pthread_sigmask(SIG_SETMASK, &sigs, NULL);
 
 	while (!stop) {

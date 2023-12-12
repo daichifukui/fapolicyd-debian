@@ -1,4 +1,4 @@
-name: almalinux-build
+name: rockylinux9-build
 
 on:
   push:
@@ -9,7 +9,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    container: almalinux
+    container: rockylinux/rockylinux:9
 
     steps:
     - uses: actions/checkout@v2
@@ -20,11 +20,11 @@ jobs:
     - name: print version
       run: cat /etc/*release
 
-    - name: installing dependecies 1
+    - name: installing dependencies 1
       run: dnf -y install epel-release dnf-plugins-core python3-dnf-plugins-core util-linux --nogpgcheck
 
-    - name: installing dependecies 2
-      run:  dnf -y builddep ./fapolicyd.spec --enablerepo='powertools' --nogpgcheck
+    - name: installing dependencies 2
+      run:  dnf -y builddep ./fapolicyd.spec --enablerepo='crb' --nogpgcheck
 
     - name: generate config files
       run: ./autogen.sh
