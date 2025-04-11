@@ -1,6 +1,6 @@
 /*
  * policy.c - functions that encapsulate the notion of a policy
- * Copyright (c) 2016,2019-23 Red Hat
+ * Copyright (c) 2016,2019-24 Red Hat Inc.
  * All Rights Reserved.
  *
  * This software may be freely redistributed and/or modified under the
@@ -33,6 +33,7 @@
 #include <string.h>
 #include <limits.h>
 #include <stdlib.h>
+#include <stdbool.h>
 #include <stdatomic.h>
 
 #include "database.h"
@@ -55,7 +56,7 @@ static nvlist_t fields[MAX_SYSLOG_FIELDS];
 static unsigned int num_fields;
 
 extern volatile atomic_bool stop;
-volatile atomic_bool reload_rules = 0;
+volatile atomic_bool reload_rules = false;
 
 static const nv_t table[] = {
 {       NO_OPINION, "no-opinion" },
@@ -217,7 +218,22 @@ static FILE *open_file(void)
 		}
 	}
 
-	f = fdopen(fd, "r");
+    struct stat sb;
+    if (fstat(fd, &sb)) {
+        msg(LOG_ERR, "Failed to stat rule file %s", strerror(errno));
+        close(fd);
+        return NULL;
+    }
+
+    char *sha_buf = get_hash_from_fd2(fd, sb.st_size, 1);
+    if (sha_buf) {
+        msg(LOG_INFO, "Ruleset identity: %s", sha_buf);
+        free(sha_buf);
+    } else {
+        msg(LOG_WARNING, "Failed to hash rule identity %s", strerror(errno));
+    }
+
+    f = fdopen(fd, "r");
 	if (f == NULL) {
 		msg(LOG_ERR, "Error - fdopen failed (%s)",
 			strerror(errno));
@@ -342,7 +358,7 @@ int do_reload_rules(const conf_t *_config)
 }
 
 static char *format_value(int item, unsigned int num, decision_t results,
-	event_t *e) MALLOCLIKE;
+	event_t *e) __attr_dealloc_free;
 static char *format_value(int item, unsigned int num, decision_t results,
 	event_t *e)
 {
@@ -546,10 +562,15 @@ static int test_info_api(int fd)
 }
 #endif
 
+#ifdef USE_RPM
+int push_fd_to_buffer(int);
+extern volatile atomic_bool ongoing_rpm_operation;
+extern const char *rpm_dir_path;
+extern ssize_t rpm_dir_path_len;
+#endif
 void reply_event(int fd, const struct fanotify_event_metadata *metadata,
 		unsigned reply, event_t *e)
 {
-	close(metadata->fd);
 #ifdef FAN_AUDIT_RULE_NUM
 	static int use_new = 2;
 	if (use_new == 2)
@@ -588,6 +609,24 @@ void reply_event(int fd, const struct fanotify_event_metadata *metadata,
 	response.fd = metadata->fd;
 	response.response = reply;
 	write(fd, &response, sizeof(struct fanotify_response));
+
+#ifdef USE_RPM
+	if (ongoing_rpm_operation) {
+
+		object_attr_t *obj;
+		char *path = NULL;
+		if (e && (obj = get_obj_attr(e, PATH))) {
+			path = obj->o;
+		}
+
+		if (path && !strncmp(path, rpm_dir_path, rpm_dir_path_len)) {
+			if(push_fd_to_buffer(metadata->fd))
+				close(metadata->fd);
+			return; // no close for now
+		}
+	}
+#endif
+	close(metadata->fd);
 }
 
 

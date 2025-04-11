@@ -263,9 +263,7 @@ In this report, you can see that the internal request queue maxed out at 7.
 This means that the daemon had at most 7 threads/processes waiting. This
 shows that it got a little backed up but was handling requests pretty quick.
 If this number were big, like more than 200, then increasing the q_size may
-be necessary. Note that if you go above 1015, then systemd might need to be
-told to allow more than 1024 descriptors. In the fapolicyd.service file, you
-will need to add LimitNOFILE=16384 or some number bigger than your queue.
+be necessary.
 
 Another statistic worth looking at is the hits to evictions ratio. When a
 request has nowhere to put information, it has to evict something to make
@@ -280,6 +278,11 @@ a prime number, you will get less cache churn due to collisions than if it
 had a common denominator. Some primes you might consider for cache size are:
 1021, 1549, 2039, 4099, 6143, 8191, 10243, 12281, 16381, 20483, 24571,
 28669, 32687, 40961, 49157, 57347, 65353, etc.
+
+This report can be scheduled to be written periodically by setting the
+configuration option `report_interval`. This option is set to `0` by default
+which disables the reporting interval. A positive value for this option
+specifies the number of seconds to wait between reports.
 
 Also, it should be mentioned that the more rules in the policy, the more
 rules it will have to iterate over to make a decision. As for the system
@@ -543,7 +546,7 @@ The second mode is based on using IMA to calculate sha256 hashes and make them
 available through extended attributes. This incurs only the overhead of calling
 fgetxattr which is fast since there is no path name resolution. The file system
 must support i_version. For XFS, this is enabled by default. For other file
-systems, this means you need to add the i_version mount option. In either
+systems, this means you need to add the iversion mount option. In either
 case, IMA must be setup appropriately.
 
 The third mode is where fapolicyd calculates a SHA256 hash of the file itself
@@ -566,9 +569,9 @@ daemon. So, this is not designed to prevent root from doing things. None of
 the integrity subsystems on Linux are designed to prevent root from doing
 things. There has to be a way of doing updates or disabling something for
 troubleshooting. For example, you can change IMA to ima_appraise=fix in
-/etc/default/grub. You can run setenforce=0 to turn off selinux. You can also
-set selinux=0 for the boot prompt. The IPE integrity subsystem can be turned
-off via 
+/etc/default/grub. You can run setenforce 0 to turn off SELinux. You can also
+set selinux=0 or enforcing=0 for the boot prompt. The IPE integrity subsystem
+can be turned off via 
 
 ```
 echo -n 0 > "/sys/kernel/security/ipe/Ex Policy/active"

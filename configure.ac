@@ -1,8 +1,10 @@
 AC_REVISION($Revision: 1.3 $)dnl
-AC_INIT([fapolicyd],[1.3.3])
-AC_PREREQ([2.50])dnl
+AC_INIT([fapolicyd],[1.3.4])
+AC_PREREQ([2.60])dnl
 AC_CONFIG_HEADERS([config.h])
 AC_CONFIG_MACRO_DIR([m4])
+
+AC_USE_SYSTEM_EXTENSIONS
 
 AC_CANONICAL_TARGET
 AM_INIT_AUTOMAKE(foreign subdir-objects)
@@ -51,6 +53,68 @@ AC_COMPILE_IFELSE(
 )
 AC_MSG_RESULT($ACCESS)
 
+AC_MSG_CHECKING(__attr_dealloc_free support)
+AC_COMPILE_IFELSE(
+  [AC_LANG_SOURCE(
+    [[
+      #include <stdlib.h>
+      const char *strdup(const char *buf) __attr_dealloc_free;
+      int main(void) { return 0; }]])],
+  [DEALLOC="yes"],
+  [DEALLOC="no"]
+)
+AC_MSG_RESULT($DEALLOC)
+
+
+withval=""
+AC_ARG_WITH(asan,
+AS_HELP_STRING([--with-asan],[build with asan sanitizer (default=no)]),
+use_asan=yes,use_asan=$withval)
+
+if test x$use_asan = xyes ; then
+  AC_LANG_PUSH([C])
+
+  CCFLAGS="-fno-omit-frame-pointer"
+  ASAN_CFLAGS=""
+
+  for CFLAG in $CCFLAGS; do
+      echo -n "checking for $CFLAG... "
+      TMPFLAGS="$CFLAGS"
+      CFLAGS="$CFLAGS $CFLAG"
+      AC_LINK_IFELSE([AC_LANG_PROGRAM([[]], [[]])],[ASAN_CFLAGS="$ASAN_CFLAGS $CFLAG"
+      AC_MSG_RESULT(yes)],
+      [AC_MSG_RESULT(no)])
+      CFLAGS="$TMPFLAGS"
+  done
+
+  LLDFLAGS="-faddress-sanitizer -fsanitize=address"
+  ASAN_LDFLAGS=""
+
+  for LDFLAG in $LLDFLAGS; do
+      echo -n "checking for $LDFLAG... "
+      TMPLDFLAGS="$LDFLAGS"
+      LDFLAGS="$LDFLAGS $LDFLAG"
+      AC_LINK_IFELSE([AC_LANG_PROGRAM([[]], [[]])],[ASAN_LDFLAGS="$ASAN_LDFLAGS $LDFLAG"
+      AC_MSG_RESULT(yes)],
+      [AC_MSG_RESULT(no)])
+      LDFLAGS="$TMPLDFLAGS"
+  done
+
+ # how many flags should pass? just one "-fno-omit-frame-pointer"
+  if [[ -z "$ASAN_CFLAGS" ]] || [[ "`echo "$ASAN_CFLAGS" | wc -w`" -ne 1 ]]; then
+     AC_MSG_ERROR([ Compiler does not support asan sanitizer cflags ])
+  fi
+
+  # how many flags should pass? just one of "-faddress-sanitizer -fsanitize=address"
+  if [[ -z "$ASAN_LDFLAGS" ]] || [[ "`echo "$ASAN_LDFLAGS" | wc -w`" -ne 1 ]]; then
+     AC_MSG_ERROR([ Compiler does not support asan sanitizer ldflags])
+  fi
+
+  CFLAGS="$CFLAGS $ASAN_CFLAGS -O0"
+  LDFLAGS="$LDFLAGS $ASAN_LDFLAGS"
+  AC_DEFINE([USE_ASAN], [1], [Address Sanitizer is enabled])
+fi
+
 AC_ARG_WITH(audit,
 AS_HELP_STRING([--with-audit],[turn on decision auditing (default=no)]),
 AC_DEFINE(USE_AUDIT,1,[Define if you want to enable decision auditing.]),
@@ -86,6 +150,8 @@ if test x$use_deb = xyes ; then
 fi
 AM_CONDITIONAL(WITH_DEB, test x$use_deb = xyes)
 
+AM_CONDITIONAL(NEED_MD5, test x$use_deb = xyes)
+
 dnl FIXME some day pass this on the command line
 def_systemdsystemunitdir=${prefix}/lib/systemd/system
 AC_SUBST([systemdsystemunitdir], [$def_systemdsystemunitdir])
@@ -95,7 +161,7 @@ echo Checking for required header files
 AC_CHECK_HEADER(sys/fanotify.h, , [AC_MSG_ERROR(
 ["Couldn't find sys/fanotify.h...your kernel might not be new enough"] )])
 AC_CHECK_FUNCS(fexecve, [], [])
-
+AC_CHECK_FUNCS([gettid])
 AC_CHECK_HEADER(uthash.h, , [AC_MSG_ERROR(
 ["Couldn't find uthash.h...uthash-devel is missing"] )])
 
@@ -111,6 +177,10 @@ AC_CHECK_LIB(lmdb, mdb_env_create, , [AC_MSG_ERROR([liblmdb not found])], -llmdb
 
 LD_SO_PATH
 
+if test x$use_rpm = xyes ; then
+RPMDB_PATH
+fi
+
 AC_CONFIG_FILES([Makefile src/Makefile src/tests/Makefile init/Makefile doc/Makefile rules.d/Makefile])
 AC_OUTPUT
 
@@ -123,6 +193,9 @@ echo "
   Compiler:               $CC
   Compiler flags:
 `echo $CFLAGS | fmt -w 50 | sed 's,^,                          ,'`
+  Linker flags:
+`echo $LDFLAGS | fmt -w 50 | sed 's,^,                          ,'`
   __attr_access support:  $ACCESS
+  __attr_dealloc_free support: $DEALLOC
 "
  
