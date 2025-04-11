@@ -28,6 +28,8 @@
 #include <stdio.h>
 #include <sys/types.h>
 #include <sys/fanotify.h>
+#include <stdatomic.h>
+#include "gcc-attributes.h"
 
 struct queue
 {
@@ -37,16 +39,16 @@ struct queue
 	size_t num_entries;
 	size_t entry_size;
 	size_t queue_head;
-	size_t queue_length;
-	unsigned int max_depth;
+	atomic_size_t queue_length;
 	unsigned char buffer[]; /* Used only locally within q_peek() */
 };
 
-/* Open a queue for use */
-struct queue *q_open(size_t num_entries);
-
 /* Close Q. */
 void q_close(struct queue *q);
+
+/* Open a queue for use */
+struct queue *q_open(size_t num_entries) __attribute_malloc__
+		     __attr_dealloc (q_close, 1);
 
 /* Write out q_depth */
 void q_report(FILE *f);

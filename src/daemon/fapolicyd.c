@@ -23,8 +23,6 @@
  *   Radovan Sroka <rsroka@redhat.com>
  */
 
-#define _GNU_SOURCE	   /* gettid() in unistd.h */
-
 #include "config.h"
 #include <stdio.h>
 #include <poll.h>
@@ -41,9 +39,13 @@
 #include <linux/unistd.h>  /* syscall numbers */
 #include <sys/stat.h>	   /* umask */
 #include <seccomp.h>
+#include <stdbool.h>
 #include <stdatomic.h>
 #include <limits.h>        /* PATH_MAX */
 #include <locale.h>
+#ifndef HAVE_GETTID
+#include <sys/syscall.h>
+#endif
 #include "notify.h"
 #include "policy.h"
 #include "event.h"
@@ -64,7 +66,7 @@
 unsigned int debug_mode = 0, permissive = 0;
 
 // Signal handler notifications
-volatile atomic_bool stop = 0, hup = 0, run_stats = 0;
+volatile atomic_bool stop = false, hup = false, run_stats = false;
 
 // Local variables
 static conf_t config;
@@ -84,6 +86,12 @@ static mlist *m = NULL;
 
 static void usage(void) NORETURN;
 
+#ifndef HAVE_GETTID
+pid_t gettid(void)
+{
+	return syscall(SYS_gettid);
+}
+#endif
 
 static void install_syscall_filter(void)
 {
@@ -204,16 +212,16 @@ static void init_fs_list(const char *watch_fs)
 }
 
 
-static void term_handler(int sig)
+static void term_handler(int sig __attribute__((unused)))
 {
-	stop = 1 + sig; // Just so its used...
+	stop = true;
 }
 
 
 static void coredump_handler(int sig)
 {
 	if (getpid() == gettid()) {
-		unmark_fanotify_and_close_fd(m);
+		unmark_fanotify(m);
 		unlink_fifo();
 		signal(sig, SIG_DFL);
 		kill(getpid(), sig);
@@ -229,14 +237,14 @@ static void coredump_handler(int sig)
 }
 
 
-static void hup_handler(int sig)
+static void hup_handler(int sig __attribute__((unused)))
 {
-	hup = 1 + sig; // Just so its used...
+	hup = true;
 }
 
 static void usr1_handler(int sig __attribute__((unused)))
 {
-	run_stats = 1;
+	run_stats = true;
 }
 
 /*
@@ -361,10 +369,13 @@ static void handle_mounts(int fd)
 
 	// Rewind the descriptor
 	lseek(fd, 0, SEEK_SET);
-	fd_fgets_rewind();
+	fd_fgets_context_t * fd_fgets_context = fd_fgets_init();
+	if (!fd_fgets_context)
+		return;
+
 	mlist_mark_all_deleted(m);
 	do {
-		int rc = fd_fgets(buf, sizeof(buf), fd);
+		int rc = fd_fgets(fd_fgets_context, buf, sizeof(buf), fd);
 		// Get a line
 		if (rc > 0) {
 			// Parse it
@@ -383,8 +394,9 @@ static void handle_mounts(int fd)
 			}
 		} else if (rc < 0) // Some kind of error - stop
 			break;
-	} while (!fd_fgets_eof());
+	} while (!fd_fgets_eof(fd_fgets_context));
 
+	fd_fgets_destroy(fd_fgets_context);
 	// update marks
 	fanotify_update(m);
 }
@@ -413,11 +425,15 @@ void do_stat_report(FILE *f, int shutdown)
 
 int already_running(void)
 {
+	fd_fgets_context_t * fd_fgets_context = fd_fgets_init();
+	if (!fd_fgets_context)
+		return 1;
+
 	int pidfd = open(pidfile, O_RDONLY);
 	if (pidfd >= 0) {
 		char pid_buf[16];
 
-		if (fd_fgets(pid_buf, sizeof(pid_buf), pidfd)) {
+		if (fd_fgets(fd_fgets_context, pid_buf, sizeof(pid_buf), pidfd)) {
 			int pid;
 			char exe_buf[80], my_path[80];
 
@@ -449,6 +465,7 @@ int already_running(void)
 			if (pid != getpid())
 				goto err_out;
 good:
+			fd_fgets_destroy(fd_fgets_context);
 			close(pidfd);
 			unlink(pidfile);
 			return 0;
@@ -456,9 +473,13 @@ good:
 		    msg(LOG_ERR, "fapolicyd pid file found but unreadable");
 err_out: // At this point, we have a pid file, let's just assume it's alive
 	 // because if 2 are running, it deadlocks the machine
+
+		fd_fgets_destroy(fd_fgets_context);
 		close(pidfd);
 		return 1;
 	}
+
+	fd_fgets_destroy(fd_fgets_context);
 	return 0; // pid file doesn't exist, we're good to go
 }
 
@@ -468,7 +489,7 @@ int main(int argc, const char *argv[])
 	struct sigaction sa;
 	struct rlimit limit;
 
-	char *locale = setlocale(LC_TIME, "");
+	setlocale(LC_TIME, "");
 
 	if (argc > 1 && strcmp(argv[1], "--help") == 0)
 		usage();
@@ -642,7 +663,7 @@ int main(int argc, const char *argv[])
 	while (!stop) {
 		int rc;
 		if (hup) {
-			hup = 0;
+			hup = false;
 			msg(LOG_DEBUG, "Got SIGHUP");
 			reconfigure();
 		}

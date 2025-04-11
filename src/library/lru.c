@@ -35,7 +35,7 @@
 static void dequeue(Queue *queue);
 
 // The Queue Node will store the 'item' being cached
-static QNode *new_QNode(void) MALLOCLIKE;
+static QNode *new_QNode(void) __attr_dealloc_free;
 static QNode *new_QNode(void)
 {
 	QNode *temp = malloc(sizeof(QNode));
@@ -113,6 +113,11 @@ static void destroy_queue(Queue *queue)
 {
 	dump_queue_stats(queue);
 
+	// Some static analysis scanners try to flag this as a use after
+	// free accessing queue->end. This is a false positive. It is freed.
+	// However, static analysis apps are incapable of seeing that in
+	// remove_node, end is updated to a prior node as part of detaching
+	// the current end node.
 	while (queue->count)
 		dequeue(queue);
 
@@ -246,11 +251,10 @@ out:
 // Remove from the end of the queue
 static void dequeue(Queue *queue)
 {
-	QNode *temp = queue->end;
-
 	if (queue_is_empty(queue))
 		return;
 
+	QNode *temp = queue->end;
 	remove_node(queue, queue->end);
 
 	queue->cleanup(temp->item);
@@ -264,12 +268,11 @@ static void dequeue(Queue *queue)
 // Remove front of the queue because its a mismatch
 void lru_evict(Queue *queue, unsigned int key)
 {
-	Hash *hash = queue->hash;
-	QNode *temp = queue->front;
-
 	if (queue_is_empty(queue))
 		return;
 
+	Hash *hash = queue->hash;
+	QNode *temp = queue->front;
 	hash->array[key] = NULL;
 	remove_node(queue, queue->front);
 
