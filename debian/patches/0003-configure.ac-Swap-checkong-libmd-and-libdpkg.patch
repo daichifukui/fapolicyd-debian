@@ -1,7 +1,7 @@
-From 44d7829c9d59b04445840a250f9e83a1cafd9ed5 Mon Sep 17 00:00:00 2001
+From 8a6e489e8e5150e8fbf1df1be7d386cd63ed8105 Mon Sep 17 00:00:00 2001
 From: Nobuhiro Iwamatsu <iwamatsu@nigauri.org>
 Date: Mon, 2 Oct 2023 09:33:53 +0900
-Subject: [PATCH] configure.ac: Swap checkong libmd and libdpkg
+Subject: [PATCH 3/4] configure.ac: Swap checkong libmd and libdpkg
 
 The library may not be able to link depending on the specified order of the
 library. This can be changed in the order of the library check.
@@ -35,10 +35,10 @@ Signed-off-by: Nobuhiro Iwamatsu <iwamatsu@nigauri.org>
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/configure.ac b/configure.ac
-index c19935f..6505fff 100644
+index 0240291..c928563 100644
 --- a/configure.ac
 +++ b/configure.ac
-@@ -80,9 +80,9 @@ AS_HELP_STRING([--with-deb],[Use the deb database as a trust source]),
+@@ -144,9 +144,9 @@ AS_HELP_STRING([--with-deb],[Use the deb database as a trust source]),
  use_deb=$withval,use_deb=no)
  
  if test x$use_deb = xyes ; then
@@ -50,5 +50,5 @@ index c19935f..6505fff 100644
  AM_CONDITIONAL(WITH_DEB, test x$use_deb = xyes)
  
 -- 
-2.40.1
+2.47.2
 

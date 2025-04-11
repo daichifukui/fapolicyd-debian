@@ -1,7 +1,7 @@
-From a60070223747dde135e26b513f012b670285e91d Mon Sep 17 00:00:00 2001
+From 5739e95a0bb0a3aaa83a232711fe3c8236b0996c Mon Sep 17 00:00:00 2001
 From: Nobuhiro Iwamatsu <iwamatsu@nigauri.org>
 Date: Mon, 6 Nov 2023 08:45:27 +0900
-Subject: [PATCH] Fix section number of man files
+Subject: [PATCH 4/4] Fix section number of man files
 
 Signed-off-by: Nobuhiro Iwamatsu <iwamatsu@nigauri.org>
 ---
@@ -30,5 +30,5 @@ index 5fe6fad..fc80afe 100644
  fapolicyd-filter.conf \- fapolicyd filter configuration file
  .SH DESCRIPTION
 -- 
-2.42.0
+2.47.2
 
