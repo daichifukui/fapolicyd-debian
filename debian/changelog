@@ -1,8 +1,11 @@
-fapolicyd (1.3.4-1) UNRELEASED; urgency=medium
+fapolicyd (1.3.4-1) unstable; urgency=medium
 
   * New upstream released.
+  * d/patches: Refresh patches
+  * d/control: Bump Standards-Version to 4.7.2 (no changes needed)
+  * d/copyright: Update copyrigh year
 
- -- Nobuhiro Iwamatsu <iwamatsu@debian.org>  Sat, 12 Apr 2025 07:37:23 +0900
+ -- Nobuhiro Iwamatsu <iwamatsu@debian.org>  Sat, 12 Apr 2025 08:02:45 +0900
 
 fapolicyd (1.3.2+20231212+git973a86d1b4-1.1) unstable; urgency=medium
 
