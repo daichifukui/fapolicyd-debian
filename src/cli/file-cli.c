@@ -53,8 +53,13 @@ static int ftw_add_list_append(const char *fpath,
 		int typeflag,
 		struct FTW *ftwbuf __attribute__ ((unused)))
 {
-	if (typeflag == FTW_F)
-		list_append(&add_list, strdup(fpath), NULL);
+	if (typeflag == FTW_F) {
+		if (S_ISREG(sb->st_mode)) {
+			list_append(&add_list, strdup(fpath), NULL);
+		} else {
+			msg(LOG_INFO, "Skipping non regular file: %s", fpath);
+		}
+	}
 	return FTW_CONTINUE;
 }
 
@@ -67,7 +72,7 @@ static int ftw_add_list_append(const char *fpath,
  */
 static int add_list_load_path(const char *path)
 {
-	int fd = open(path, O_RDONLY);
+	int fd = open(path, O_RDONLY|O_NONBLOCK);
 	if (fd < 0) {
 		msg(LOG_ERR, "Cannot open %s", path);
 		return 1;
