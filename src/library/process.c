@@ -38,6 +38,8 @@
 #include "process.h"
 #include "file.h"
 
+#define BUF_SIZE 8192 // Buffer for reading pid status, mainly for group list
+
 #define BUFSZ 12  // Largest unsigned int is 10 characters long
 /*
  * This is an optimized integer to string conversion. It only
@@ -47,7 +49,7 @@
  */
 static const char *uitoa(unsigned int j)
 {
-	static char buf[BUFSZ];
+	static __thread char buf[BUFSZ];
 	if (j == 0)
 		return "0";
 
@@ -61,7 +63,7 @@ static const char *uitoa(unsigned int j)
 	return ptr;
 }
 
-static char ppath[40] = "/proc/";
+static __thread char ppath[40] = "/proc/";
 static inline const char *proc_path(unsigned int pid, const char *file)
 {
 	char *p = stpcpy(ppath + 6, uitoa(pid));
@@ -150,10 +152,9 @@ char *get_comm_from_pid(pid_t pid, size_t blen, char *buf)
 		ptr = strchr(buf, 0x0A);
 		if (ptr)
 			*ptr = 0;
-	} else  // FIXME: this should be NULL
-		snprintf(buf, blen-1,
-			"Error-getting-comm(errno=%d,pid=%d)",
-			errno, pid);
+	} else
+		return NULL;
+
 	return buf;
 }
 
@@ -339,7 +340,7 @@ uid_t get_program_uid_from_pid(pid_t pid)
 
 attr_sets_entry_t *get_gid_set_from_pid(pid_t pid)
 {
-	char buf[128];
+    char buf[BUF_SIZE];
 	int gid = -1;
 	FILE *f;
 	attr_sets_entry_t *set = init_standalone_set(INT);
@@ -349,7 +350,7 @@ attr_sets_entry_t *get_gid_set_from_pid(pid_t pid)
 		f = fopen(path, "rt");
 		if (f) {
 			__fsetlocking(f, FSETLOCKING_BYCALLER);
-			while (fgets(buf, 128, f)) {
+			while (fgets(buf, BUF_SIZE, f)) {
 				if (memcmp(buf, "Gid:", 4) == 0) {
 					sscanf(buf, "Gid: %d ", &gid);
 					append_int_attr_set(set, gid);
@@ -359,7 +360,7 @@ attr_sets_entry_t *get_gid_set_from_pid(pid_t pid)
 
 			char *data;
 			int offset;
-			while (fgets(buf, 128, f)) {
+			while (fgets(buf, BUF_SIZE, f)) {
 				if (memcmp(buf, "Groups:", 7) == 0) {
 					data = buf + 7;
 					while (sscanf(data," %d%n", &gid,

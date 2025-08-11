@@ -9,16 +9,13 @@
 
 Summary: Application Whitelisting Daemon
 Name: fapolicyd
-Version: 1.3.3
+Version: 1.3.5
 Release: 1%{?dist}
 License: GPL-3.0-or-later
 URL: http://people.redhat.com/sgrubb/fapolicyd
 Source0: https://people.redhat.com/sgrubb/fapolicyd/%{name}-%{version}.tar.gz
 
 #ELN %Source1: https://github.com/linux-application-whitelisting/%{name}-selinux/archive/refs/heads/%{semodule_version}.tar.gz#/%{name}-selinux-%{semodule_version}.tar.gz
-
-# we bundle uthash for rhel9
-#ELN %Source2: https://github.com/troydhanson/uthash/archive/refs/tags/v2.3.0.tar.gz#/uthash-2.3.0.tar.gz
 
 BuildRequires: gcc
 BuildRequires: kernel-headers
@@ -27,9 +24,7 @@ BuildRequires: systemd systemd-devel openssl-devel rpm-devel file-devel file
 BuildRequires: libcap-ng-devel libseccomp-devel lmdb-devel
 BuildRequires: python3-devel
 
-#ELN %%if 0%{?fedora} > 0
 BuildRequires: uthash-devel
-#ELN %%endif
 
 %if %{defined asan_build}
 BuildRequires: libasan
@@ -45,7 +40,6 @@ Requires(preun): systemd-units
 Requires(postun): systemd-units
 
 # applied in CI only
-Patch1: fapolicyd-uthash-bundle.patch
 Patch2: fapolicyd-selinux-var-run.patch
 
 %description
@@ -85,12 +79,6 @@ The %{name}-selinux package contains selinux policy for the %{name} daemon.
 %setup -q -D -T -a 1
 %endif
 
-%if 0%{?fedora} == 0
-# uthash
-%setup -q -D -T -a 2
-%patch -P1 -p1 -b .uthash
-%endif
-
 
 %if %{defined eln_build}
 %if 0%{?fedora} < 40
@@ -118,6 +106,13 @@ interpret=`readelf -e /usr/bin/bash \
 		| rev`
 
 sed -i "s|%ld_so_path%|`realpath $interpret`|g" rules.d/*.rules
+
+%if 0%{?fedora} || 0%{?rhel} > 9
+# Create a sysusers.d config file
+cat >fapolicyd.sysusers.conf <<EOF
+u fapolicyd - 'Application Whitelisting Daemon' %{_localstatedir}/lib/%{name} -
+EOF
+%endif
 
 %build
 ./autogen.sh
@@ -167,6 +162,10 @@ install -p -m 644 %{name}-selinux-%{semodule_version}/%{name}.if %{buildroot}%{_
 #cleanup
 find %{buildroot} \( -name '*.la' -o -name '*.a' \) -delete
 
+%if 0%{?fedora} || 0%{?rhel} > 9
+install -m0644 -D fapolicyd.sysusers.conf %{buildroot}%{_sysusersdir}/fapolicyd.conf
+%endif
+
 %define manage_default_rules   default_changed=0 \
   # check changed fapolicyd.rules \
   if [ -e %{_sysconfdir}/%{name}/%{name}.rules ]; then \
@@ -207,7 +206,9 @@ find %{buildroot} \( -name '*.la' -o -name '*.a' \) -delete
 make check
 
 %pre
+%if 0%{?rhel} && 0%{?rhel} <= 9
 getent passwd %{name} >/dev/null || useradd -r -M -d %{_localstatedir}/lib/%{name} -s /sbin/nologin -c "Application Whitelisting Daemon" %{name}
+%endif
 if [ $1 -eq 2 ]; then
 # detect changed default rules in case of upgrade
 %manage_default_rules
@@ -268,6 +269,7 @@ fi
 %attr(644,root,root) %{_tmpfilesdir}/%{name}.conf
 %attr(755,root,root) %{_sbindir}/%{name}
 %attr(755,root,root) %{_sbindir}/%{name}-cli
+%attr(755,root,root) %{_sbindir}/%{name}-rpm-loader
 %attr(755,root,root) %{_sbindir}/fagenrules
 %attr(644,root,root) %{_mandir}/man8/*
 %attr(644,root,root) %{_mandir}/man5/*
@@ -277,6 +279,9 @@ fi
 %ghost %attr(660,root,%{name}) /run/%{name}/%{name}.fifo
 %ghost %attr(660,%{name},%{name}) %verify(not md5 size mtime) %{_localstatedir}/lib/%{name}/data.mdb
 %ghost %attr(660,%{name},%{name}) %verify(not md5 size mtime) %{_localstatedir}/lib/%{name}/lock.mdb
+%if 0%{?fedora} || 0%{?rhel} > 9
+%{_sysusersdir}/fapolicyd.conf
+%endif
 
 %if %{defined eln_build}
 %files selinux
@@ -299,5 +304,5 @@ fi
 %endif
 
 %changelog
-* Mon Apr 29 2024 Steve Grubb <sgrubb@redhat.com> 1.3.4-1
+* Mon Oct 28 2024 Steve Grubb <sgrubb@redhat.com> 1.3.5-1
 - New release

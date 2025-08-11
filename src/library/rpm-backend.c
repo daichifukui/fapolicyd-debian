@@ -23,12 +23,20 @@
  */
 
 #include "config.h"
+#include <ctype.h>
+#include <stdio.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/syslog.h>
+#include <sys/syslog.h>
 #include <sys/types.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#include <spawn.h>
+#include <fcntl.h>
 #include <rpm/rpmlib.h>
 #include <rpm/rpmts.h>
 #include <rpm/rpmmacro.h>
@@ -36,21 +44,29 @@
 #include <rpm/rpmdb.h>
 #include <rpm/rpmpgp.h>
 #include <fnmatch.h>
+#include <sys/mman.h>
 
 #include <uthash.h>
 
 #include "message.h"
 #include "gcc-attributes.h"
+#include "fd-fgets.h"
 #include "fapolicyd-backend.h"
 #include "llist.h"
 
 #include "filter.h"
+#include "file.h"
+
+
+extern atomic_bool stop;
+
+int do_rpm_init_backend(void);
+int do_rpm_load_list(const conf_t *);
+int do_rpm_destroy_backend(void);
 
 static int rpm_init_backend(void);
 static int rpm_load_list(const conf_t *);
 static int rpm_destroy_backend(void);
-
-volatile atomic_bool ongoing_rpm_operation = 0;
 
 backend rpm_backend =
 {
@@ -61,75 +77,6 @@ backend rpm_backend =
 	/* list initialization */
 	{ 0, 0, NULL },
 };
-
-#ifdef RPM_DB_PATH
-const char *rpm_dir_path = RPM_DB_PATH;
-#else
-const char *rpm_dir_path = "/usr/lib/sysimage/rpm";
-#endif
-ssize_t rpm_dir_path_len = -1;
-
-
-static size_t fd_buffer_size = 0;
-static size_t fd_buffer_pos = 0;
-static int *fd_buffer = NULL;
-
-#define MIN_BUFFER_SIZE 512
-static int init_fd_buffer(void) {
-	struct rlimit limit;
-	getrlimit(RLIMIT_NOFILE, &limit);
-
-	fd_buffer_size = limit.rlim_cur / 4;
-	if (fd_buffer_size < MIN_BUFFER_SIZE)
-		fd_buffer_size = MIN_BUFFER_SIZE;
-
-	fd_buffer = malloc(fd_buffer_size * sizeof(int));
-	if (!fd_buffer)
-		return 1;
-
-	for(size_t i = 0 ; i < fd_buffer_size; i++)
-		fd_buffer[i] = -1;
-
-	msg(LOG_DEBUG, "FD buffer size set to: %ld",  fd_buffer_size);
-	return 0;
-}
-
-int push_fd_to_buffer(int fd) {
-
-	if (!fd_buffer) {
-		msg(LOG_ERR, "FD buffer already freed!");
-		return 1;
-	}
-	if (fd_buffer_pos < fd_buffer_size) {
-		msg(LOG_DEBUG, "Pushing to FD buffer(%ld), ocupancy: %ld", fd_buffer_size,  fd_buffer_pos);
-		fd_buffer[fd_buffer_pos++] = fd;
-		return 0;
-	}
-
-	msg(LOG_ERR, "FD buffer full");
-	return 1;
-}
-
-static void close_fds_in_buffer(void) {
-	if (fd_buffer_pos)
-		msg(LOG_DEBUG, "Closing FDs from buffer, size: %ld",  fd_buffer_pos);
-	for (size_t i = 0 ; i < fd_buffer_pos ; i++) {
-		close(fd_buffer[i]);
-		fd_buffer[i] = -1;
-	}
-
-	fd_buffer_pos = 0;
-}
-
-static void destroy_fd_buffer(void) {
-
-	if (!fd_buffer)
-		return;
-
-	free(fd_buffer);
-	fd_buffer = NULL;
-	fd_buffer_size = -1;
-}
 
 static rpmts ts = NULL;
 static rpmdbMatchIterator mi = NULL;
@@ -205,9 +152,24 @@ static rpm_loff_t get_file_size_rpm(void)
 	return rpmfiFSize(fi);
 }
 
-static char *get_sha256_rpm(void)
+static char *get_sha256_rpm(int *len)
 {
-	return rpmfiFDigestHex(fi, NULL);
+	// The rpm database has SHA512, SHA26, and SHA1 hashes. This uses
+	// a static buffer to avoid a short lived malloc/free cycle.
+	static char sha[SHA512_LEN * 2 + 1];
+	const unsigned char *digest;
+	size_t tlen = 0;
+
+	// This gets the binary form of the hash.
+	digest = rpmfiFDigest(fi, NULL, &tlen);
+	if (digest && len) // clip to sha512 size.
+		bytes2hex(sha, digest, tlen > SHA512_LEN ? SHA512_LEN : tlen);
+	else
+		sha[0] = 0;
+
+	// Return the length to avoid a strlen call later.
+	*len = 2*tlen;
+	return sha;
 }
 
 static int is_dir_link_rpm(void)
@@ -258,8 +220,136 @@ struct _hash_record {
 	UT_hash_handle hh;
 };
 
-extern unsigned int debug_mode;
+#define BUFFER_SIZE 4096
+#define MAX_DELIMS 3
 static int rpm_load_list(const conf_t *conf)
+{
+
+// before the spawn
+	int sv[2];
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) < 0) {
+		msg(LOG_ERR, "socketpair failed");
+		exit(1);
+	}
+
+	posix_spawn_file_actions_t actions;
+	posix_spawn_file_actions_init(&actions);
+
+	// child sees sv[1] as FD 3 (arbitrary but fixed)
+	posix_spawn_file_actions_adddup2(&actions, sv[1], 3);
+	posix_spawn_file_actions_addclose(&actions, sv[0]);
+	posix_spawn_file_actions_addclose(&actions, sv[1]);
+
+	char *argv[] = { "fapolicyd-rpm-loader", NULL };
+	char *custom_env[] = { "FAPO_SOCK_FD=3", NULL };
+
+	pid_t pid = -1;
+	int status = posix_spawn(&pid, "/usr/sbin/fapolicyd-rpm-loader",
+							 &actions, NULL, argv, custom_env);
+	close(sv[1]);  // Parent doesn't write
+
+	if (status == 0) {
+		msg(LOG_DEBUG, "fapolicyd-rpm-loader spawned with pid: %d", pid);
+
+		struct msghdr  _msg  = {0};
+		struct iovec   iov  = { .iov_base = (char[1]){0}, .iov_len = 1 };
+		union { struct cmsghdr align; char buf[CMSG_SPACE(sizeof(int))]; } cmsgbuf;
+		_msg.msg_iov    = &iov;
+		_msg.msg_iovlen = 1;
+		_msg.msg_control = cmsgbuf.buf;
+		_msg.msg_controllen = sizeof cmsgbuf.buf;
+
+		if (recvmsg(sv[0], &_msg, 0) < 0) {
+			msg(LOG_ERR, "recvmesg failed");
+			exit(1);
+		}
+		close(sv[0]);
+
+		struct cmsghdr *c = CMSG_FIRSTHDR(&_msg);
+		if (!c || c->cmsg_type != SCM_RIGHTS) {
+			msg(LOG_ERR, "missing fd");
+			exit(1);
+		}
+
+		int memfd;
+		memcpy(&memfd, CMSG_DATA(c), sizeof memfd);
+
+		char buff[BUFFER_SIZE];
+		fd_fgets_state_t *st = fd_fgets_init();
+
+		// On any failure, fall back to descriptor based reads
+		struct stat sb;
+		if (fstat(memfd, &sb) == 0) {
+			void *base = mmap(NULL, sb.st_size, PROT_READ,
+					  MAP_PRIVATE, memfd, 0);
+
+			if (base != MAP_FAILED)
+				fd_setvbuf_r(st,base,sb.st_size,MEM_MMAP_FILE);
+		}
+
+		do {
+			int res = fd_fgets_r(st, buff, sizeof(buff), memfd);
+			if (res == -1) {
+				msg(LOG_ERR, "fd_fgets_r on memfd");
+				break;
+			}
+			else if (res > 0) {
+				char* end  = strchr(buff, '\n');
+
+				if (end == NULL) {
+					msg(LOG_ERR, "Too long line?");
+						continue;
+				}
+
+				int size = end - buff;
+				*end = '\0';
+
+				// its better to parse it from the end because
+				// there can be space in file name
+				int delims = 0;
+				char * delim = NULL;
+				for (int i = size-1 ; i >= 0 ; i--) {
+					if (isspace(buff[i])) {
+						delim = &buff[i];
+						delims++;
+					}
+					if (delims >= MAX_DELIMS) {
+						buff[i] = '\0';
+						break;
+					}
+				}
+
+				char *index = strdup(buff);
+				char *data = strdup(delim + 1);
+				if (!index || !data) {
+					free(index);
+					free(data);
+					continue;
+				}
+
+				list_append(&rpm_backend.list, index, data);
+			}
+		} while(!fd_fgets_eof_r(st));
+
+		fd_fgets_destroy(st);
+		waitpid(pid, NULL, 0);
+	} else {
+		msg(LOG_ERR, "posix_spawn failed: %s\n", strerror(status));
+	}
+
+	posix_spawn_file_actions_destroy(&actions);
+
+	if (rpm_backend.list.count == 0) {
+		msg(LOG_DEBUG, "Recieved 0 files from rpmdb loader");
+		return 1;
+	}
+
+	return 0;
+}
+
+// this function is used in fapolicyd-rpm-loader
+extern unsigned int debug_mode;
+int do_rpm_load_list(const conf_t *conf)
 {
 	int rc;
 	unsigned int msg_count = 0;
@@ -271,8 +361,6 @@ static int rpm_load_list(const conf_t *conf)
 	// hash table
 	struct _hash_record *hashtable = NULL;
 
-	ongoing_rpm_operation = 1;
-
 	msg(LOG_INFO, "Loading rpmdb backend");
 	if ((rc = init_rpm())) {
 		msg(LOG_ERR, "init_rpm() failed (%d)", rc);
@@ -280,9 +368,9 @@ static int rpm_load_list(const conf_t *conf)
 	}
 
 	// Loop across the rpm database
-	while (get_next_package_rpm()) {
+	while (!stop && get_next_package_rpm()) {
 		// Loop across the packages
-		while (get_next_file_rpm()) {
+		while (!stop && get_next_file_rpm()) {
 			// We do not want directories or symlinks in the
 			// database. Multiple packages can own the same
 			// directory and that causes problems in the size info.
@@ -300,7 +388,8 @@ static int rpm_load_list(const conf_t *conf)
 			// Get specific file information
 			const char *file_name = get_file_name_rpm();
 			rpm_loff_t sz = get_file_size_rpm();
-			const char *sha = get_sha256_rpm();
+			int len;
+			const char *sha = get_sha256_rpm(&len);
 			char *data;
 
 			if (file_name == NULL)
@@ -309,11 +398,13 @@ static int rpm_load_list(const conf_t *conf)
 			// should we drop a path?
 			if (!filter_check(file_name)) {
 				free((void *)file_name);
-				free((void *)sha);
 				continue;
 			}
 
-			if (strlen(sha) != 64) {
+			// Note that some rpm builders have moved to
+			// SHA512. Originally this was to weed out SHA1.
+			// FIXME: This should be revisited to allow SHA512.
+			if (len != 64) {
 				// Limit this to 5 if production
 				if (debug_mode || msg_count++ < 5) {
 					msg(LOG_WARNING, "No SHA256 for %s",
@@ -323,11 +414,12 @@ static int rpm_load_list(const conf_t *conf)
 				// skip the entry if there is no sha256
 				if (conf && conf->rpm_sha256_only) {
 					free((void *)file_name);
-					free((void *)sha);
 					continue;
 				}
 			}
 
+			// We use asprintf here because the linked list
+			// takes custody of the memory and frees it later.
 			if (asprintf(	&data,
 					DATA_FORMAT,
 					tsource,
@@ -345,10 +437,15 @@ static int rpm_load_list(const conf_t *conf)
 				HASH_FIND_STR( hashtable, key, rcd );
 
 				if (!rcd) {
-					rcd = (struct _hash_record*) malloc(sizeof(struct _hash_record));
+					rcd = (struct _hash_record*)
+					    malloc(sizeof(struct _hash_record));
 					rcd->key = strdup(key);
-					HASH_ADD_KEYPTR( hh, hashtable, rcd->key, strlen(rcd->key), rcd );
-					list_append(&rpm_backend.list, file_name, data);
+					HASH_ADD_KEYPTR( hh, hashtable,
+							 rcd->key,
+							 strlen(rcd->key),
+							 rcd );
+					list_append(&rpm_backend.list,
+						    file_name, data);
 				} else {
 					free((void*)file_name);
 					free((void*)data);
@@ -356,14 +453,10 @@ static int rpm_load_list(const conf_t *conf)
 			} else {
 				free((void*)file_name);
 			}
-			free((void *)sha);
 		}
 	}
 
 	close_rpm();
-
-	ongoing_rpm_operation = 0;
-	close_fds_in_buffer();
 
 	// cleaning up
 	struct _hash_record *item, *tmp;
@@ -378,14 +471,14 @@ static int rpm_load_list(const conf_t *conf)
 
 static int rpm_init_backend(void)
 {
-	if (rpm_dir_path_len == -1) {
-		rpm_dir_path_len = strlen(rpm_dir_path);
+	list_init(&rpm_backend.list);
 
-		if(init_fd_buffer()) {
+	return 0;
+}
 
-			return 1;
-		}
-	}
+// this function is used in fapolicyd-rpm-loader
+int do_rpm_init_backend(void)
+{
 
 	if (filter_init())
 		return 1;
@@ -395,21 +488,21 @@ static int rpm_init_backend(void)
 		return 1;
 	}
 
-
 	list_init(&rpm_backend.list);
 
 	return 0;
 }
 
-
-extern volatile atomic_bool stop;
 static int rpm_destroy_backend(void)
 {
-	filter_destroy();
 	list_empty(&rpm_backend.list);
-	// for sure
-	close_fds_in_buffer();
-	if (stop)
-		destroy_fd_buffer();
+	return 0;
+}
+
+// this function is used in fapolicyd-rpm-loader
+int do_rpm_destroy_backend(void)
+{
+	list_empty(&rpm_backend.list);
+	filter_destroy();
 	return 0;
 }
