@@ -22,6 +22,7 @@
  *   Radovan Sroka <rsroka@redhat.com>
  */
 
+#include "config.h"
 #include "escape.h"
 
 #include <stdio.h>
@@ -39,23 +40,24 @@ static const char sh_set[] = "\"'`$\\!()| ";
  */
 size_t check_escape_shell(const char *input)
 {
-	unsigned int len = strlen(input);
-	size_t i = 0, cnt = 0;
+	const char *p = input;
+	size_t size = 0, cnt = 0;
 
-	while (i < len) {
+	while (*p) {
 		// \000
-		if (input[i] < 32)
+		if (*p < 32)
 			cnt += 4;
 		// \\ \/
-		else if (strchr(sh_set, input[i]))
+		else if (strchr(sh_set, *p))
 			cnt += 2;
 		// non escaped char
 		else
 			cnt++;
-		i++;
+		p++;
+		size++;
 	}
 	// if no escaped char
-	if (cnt == len)
+	if (cnt == size)
 		return 0;
 
 	return cnt;
@@ -65,8 +67,10 @@ size_t check_escape_shell(const char *input)
 char *escape_shell(const char *input, const size_t expected_size)
 {
 	char *escape_buffer;
+	const char *p;
+	unsigned int j = 0;
 
-	if(!input)
+	if (!input)
 		return NULL;
 
 	if (expected_size >= MAX_SIZE)
@@ -76,21 +80,19 @@ char *escape_shell(const char *input, const size_t expected_size)
 	if (escape_buffer == NULL)
 		return NULL;
 
-	size_t len = strlen(input);
-
-	unsigned int i = 0, j = 0;
-	while (i < len) {
-		if ((unsigned char)input[i] < 32) {
+	p = input;
+	while (*p) {
+		if ((unsigned char)*p < 32) {
 			escape_buffer[j++] = ('\\');
-			escape_buffer[j++] = ('0' + ((input[i] & 0300) >> 6));
-			escape_buffer[j++] = ('0' + ((input[i] & 0070) >> 3));
-			escape_buffer[j++] = ('0' + (input[i] & 0007));
-		} else if (strchr(sh_set, input[i])) {
+			escape_buffer[j++] = ('0' + ((*p & 0300) >> 6));
+			escape_buffer[j++] = ('0' + ((*p & 0070) >> 3));
+			escape_buffer[j++] = ('0' + (*p & 0007));
+		} else if (strchr(sh_set, *p)) {
 			escape_buffer[j++] = ('\\');
-			escape_buffer[j++] = input[i];
+			escape_buffer[j++] = *p;
 		} else
-			escape_buffer[j++] = input[i];
-		i++;
+			escape_buffer[j++] = *p;
+		p++;
 	}
 	escape_buffer[j] = '\0';	/* terminate string */
 
@@ -139,44 +141,46 @@ static char asciiHex2Bits(char X)
 // it makes code backwards compatible
 char *unescape(const char *input)
 {
-	char buffer[4096 + 1] = {0};
 	size_t input_len = strlen(input);
+	size_t out_len = 0;
+
+	for (size_t i = 0; i < input_len; i++) {
+		if (input[i] == '%' && i + 2 < input_len &&
+		    IS_HEX(input[i + 1]) && IS_HEX(input[i + 2])) {
+			out_len++;
+			i += 2;
+		} else {
+			out_len++;
+		}
+	}
+
+	if (out_len > 4096)
+		return NULL; //for backward compatibility
+
+	char *buffer = malloc(out_len + 1);
+	if (!buffer)
+		return NULL;
+
 	size_t pos = 0;
 
-	for (size_t i = 0; i < input_len; i++ ) {
-		if (input[i] == '%') {
-
-			if (i+2 < input_len && (IS_HEX(input[i+1]) && IS_HEX(input[i+2])) ) {
-				char c = asciiHex2Bits(input[i+1]);
-				char d = asciiHex2Bits(input[i+2]);
-
-				if (pos >=(sizeof(buffer) - 1))
-					return NULL;
-
-				buffer[pos++] = (c << 4) + d;
-				i += 2;
-
-			} else {
-
-				msg(LOG_WARNING, "Input %s does not have a valid escape sequence, "
-					"unable to unescape, copying char by char", input);
-
-				// if not vaid sequence, copy char by char
-				if (pos >=(sizeof(buffer) - 1))
-					return NULL;
-
-				buffer[pos++] = input[i];
-
-			}
-
+	for (size_t i = 0; i < input_len; i++) {
+		if (input[i] == '%' && i + 2 < input_len &&
+		    IS_HEX(input[i + 1]) && IS_HEX(input[i + 2])) {
+			char c = asciiHex2Bits(input[i + 1]);
+			char d = asciiHex2Bits(input[i + 2]);
+			buffer[pos++] = (c << 4) + d;
+			i += 2;
 		} else {
-
-			if (pos >=(sizeof(buffer) - 1))
-				return NULL;
-
+			if (input[i] == '%')
+				msg(LOG_WARNING,
+				    "Input %s does not have a valid escape sequence, "
+				    "unable to unescape, copying char by char",
+				    input);
 			buffer[pos++] = input[i];
 		}
 	}
 
-	return strdup(buffer);
+	buffer[pos] = '\0';
+
+	return buffer;
 }
