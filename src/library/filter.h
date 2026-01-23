@@ -30,6 +30,7 @@
 #include <stdio.h>
 
 #include "llist.h"
+#include "gcc-attributes.h"
 
 typedef enum filter_type
 {
@@ -62,7 +63,7 @@ typedef struct _stack_item
 #define MAX_FILTER_DEPTH 64
 #endif
 
-/* filter_check return codes */
+/* filter_check return codes (depth errors exclude the path) */
 typedef enum {
 	FILTER_DENY = 0,
 	FILTER_ALLOW = 1,
@@ -71,9 +72,10 @@ typedef enum {
 
 int filter_init(void);
 void filter_destroy(void);
-filter_rc_t filter_check(const char *path);
-int filter_load_file(const char *path);
+__attribute__((hot)) filter_rc_t filter_check(const char *path) __wur;
+int filter_load_file(const char *path) __wur;
 void filter_set_trace(FILE *stream);
+int filter_prune_list(list_t *list, const char *path) __wur;
 
 
 #endif // FILTER_H_

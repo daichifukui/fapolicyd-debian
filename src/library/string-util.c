@@ -30,6 +30,8 @@
 
 #include "string-util.h"
 
+#pragma GCC optimize("O3")
+
 char *fapolicyd_strtrim(char *s)
 {
 	if (!s)
@@ -62,7 +64,20 @@ char *fapolicyd_strcat(const char *s1, const char *s2)
 	char *r = malloc(s1_len + s2_len + 1);
 	if (r == NULL)
 		return NULL;
-	strcpy(r, s1);
-	strcat(r, s2);
+	memcpy(r, s1, s1_len);
+	memcpy(r + s1_len, s2, s2_len + 1);  // includes null terminator
 	return r;
+}
+
+char *fapolicyd_strnchr(const char *s, int c, size_t len)
+{
+	unsigned char uc = (unsigned char)c;
+
+	for (; len--; ++s) {
+		if ((unsigned char)*s == uc)
+			return (char *)s;
+		if (*s == '\0')
+			break;
+	}
+	return NULL;
 }

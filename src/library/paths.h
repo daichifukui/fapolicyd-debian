@@ -24,10 +24,11 @@
 #ifndef GLOBALS_H
 #define GLOBALS_H
 
-#define DAEMON_PATH     "/usr/sbin/fapolicyd"
 #define CONFIG_FILE     "/etc/fapolicyd/fapolicyd.conf"
 #define OLD_RULES_FILE  "/etc/fapolicyd/fapolicyd.rules"
 #define RULES_FILE      "/etc/fapolicyd/compiled.rules"
+#define LANGUAGE_RULES_FILE  "/etc/fapolicyd/rules.d/10-languages.rules"
+#define MOUNTS_FILE     "/proc/mounts"
 #define TRUST_DIR_PATH  "/etc/fapolicyd/trust.d/"
 #define TRUST_FILE_PATH "/etc/fapolicyd/fapolicyd.trust"
 #define DB_DIR          "/var/lib/fapolicyd"
@@ -40,5 +41,6 @@
 
 #define OLD_FILTER_FILE "/etc/fapolicyd/rpm-filter.conf"
 #define FILTER_FILE     "/etc/fapolicyd/fapolicyd-filter.conf"
+#define MAGIC_PATH     "/usr/share/fapolicyd/fapolicyd-magic.mgc"
 
 #endif

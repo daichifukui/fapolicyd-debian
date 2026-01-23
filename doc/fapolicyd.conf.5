@@ -36,7 +36,7 @@ This option controls whether (1) or not (0) fapolicyd should add subject and obj
 
 .TP
 .B db_max_size
-This option controls how many megabytes to allow the trust database to grow to. If you have lots of packages installed, then you want to make it bigger. The default value is 100 megabytes.
+This option controls how many megabytes to allow the trust database to grow to. If you have lots of packages installed, then you want to make it bigger. The default value is 100 megabytes. The special value "auto" tells the daemon to size the trust database based on current utilization whenever it starts or rebuilds the database. Auto sizing targets roughly 75% usage, grows when use exceeds 85% or shrinks when it falls under 65%, and increases the size by 25% and retries if a rebuild runs out of space mid-flight.
 
 .TP
 .B subj_cache_size
@@ -49,6 +49,24 @@ This option controls how many entries the object cache holds. You want the size 
 .TP
 .B watch_fs
 This is a comma separated list of file systems that should be watched for access permission. No attempt is made to validate the file systems names. They should exactly match the name presented in the first column of /proc/mounts. If this is not configured, it will default to watching ext4, xfs, and tmpfs.
+
+.TP
+.B ignore_mounts
+.B ignore_mounts
+A comma\-separated list of mount points that fapolicyd must not watch, even when their filesystem type matches
+.BR watch_fs .
+Entries must be absolute paths exactly as shown in the second column of
+.BR /proc/mounts ;
+whitespace around commas is ignored. Each listed mount
+.B must
+be mounted with the
+.BR noexec
+option; otherwise the daemon warns and monitors the mount point instead. The root filesystem
+.B /
+is always monitored. This option cannot be combined with
+.BR allow_filesystem_mark =1 .
+See the discussion in
+.BR "SECURITY CONSIDERATIONS FOR ignore_mounts" .
 
 .TP
 .B trust
@@ -68,7 +86,7 @@ and does no integrity checking.
 Selecting this option will compare the size of the file with what it was knows to be. This is better than nothing and very fast since fapolicyd already collects size information during normal processing. However, an attacker could replace the file and as long as the size matches, it will not be detected.
 .TP
 .B ima
-Selecting this option will use a SHA256 hash that the IMA subsystem places in a file's extended attributes in addition to the size check. This means that all file systems holding executable code must support extended attributes.
+Selecting this option will use a hash that the IMA subsystem places in a file's extended attributes in addition to the size check. IMA measurements can be SHA256 or SHA512 depending on kernel policy. When the IMA digest and trust metadata disagree, fapolicyd recomputes the IMA hash for a single retry before logging rate-limited warnings. The recomputation adds hashing overhead on the first mismatch and there is currently no configuration knob to disable these warnings. This means that all file systems holding executable code must support extended attributes.
 .TP
 .B sha256
 Selecting this option will calculate a SHA256 hash by cryptographic means. A size check will also be performed.
@@ -85,15 +103,54 @@ Example:
 
 .TP
 .B rpm_sha256_only
-The option set to 1 forces the daemon to work only with SHA256 hashes. This is useful on the systems where the integrity is set to SHA256 or IMA and some rpms were originally built with e.g. SHA1. The daemon will ignore these SHA1 entries therefore they can be added manually via CLI with correct SHA256 to a trust file later. If set to 0 the daemon stores SHA1 in trustdb as well. This is compatible with older behavior which works with the integrity set to NONE and SIZE. The NONE or SIZE integrity setting considers the files installed via rpm as trusted and it does not care about their hashes at all. On the other hand the integrity set to SHA256 or IMA will never consider a file with SHA1 in trustdb as trusted. The default value is 0.
+When this option is set to 1, it will force the daemon to work only with SHA256 and larger hashes. This is useful on the systems where the integrity is set to SHA256 or IMA and some rpms were originally built with e.g. SHA1. The daemon will ignore these SHA1 entries. If set to 0 the daemon stores SHA1/MD5 in trustdb as well. This is compatible with older behavior which works with the integrity set to NONE and SIZE. The NONE or SIZE integrity setting considers the files installed via rpm as trusted and it does not care about their hashes at all. On the other hand the integrity set to SHA256 or IMA will never consider a file with SHA1 in trustdb as trusted. The default value is 0.
 
 .TP
 .B allow_filesystem_mark
 When this option is set to 1, it allows fapolicyd to monitor file access events on the underlying file system when they are bind mounted or are overlayed (e.g. the overlayfs). Normally they block fapolicyd from seeing events on the underlying file systems. This may or may not be desirable. For example, you might start seeing containers accessing things outside of the container but there is no source of trust for the container. In that case you probably do not want to see access from the container. Or maybe you do not use containers but want to control anything run by systemd-run when dynamic users are allowed. In that case you probably want to turn it on. Not all kernel's support this option. Therefore the default value is 0.
+This option cannot be used when \fBignore_mounts\fP lists one or more paths.
+Filesystem marks extend monitoring beneath bind or overlay mounts in a way
+that prevents individual mount points from being ignored. When both options
+appear in the configuration the daemon terminates with an error so the
+conflict can be corrected before startup.
 
 .TP
 .B report_interval
 This option specifies a reporting interval, measured in seconds, which fapolicyd uses to schedule a recurring dump of internal performance statistics to the \fBfapolicyd.state\fP file. The default value of 0 disables interval reporting.
+
+.SS SECURITY CONSIDERATIONS FOR ignore_mounts
+Ignoring a mount removes fanotify visibility for that tree. fapolicyd will
+.B not
+evaluate reads/opens that occur on the ignored mount, which reduces load but creates blind spots in policy enforcement.
+
+.IP \[bu] 2
+\fBInterpreters and plugins:\fR Even with \fBnoexec\fR, trusted interpreters (shell, Python, Java, Node.js, etc.) and applications that load plugins, bytecode, or data\-driven modules may read and act on files from the ignored mount. Those accesses bypass fapolicyd because no fanotify mark is placed there.
+.IP \[bu]
+\fBPolicy blind spots:\fR Content copied into the ignored tree is not evaluated while it resides there. Risk may surface only after the content moves to a monitored location.
+.IP \[bu]
+\fBCoverage of system paths:\fR The root filesystem \fB/\fR is always monitored so core paths (e.g., \fI/usr\fR) remain protected. Do not rely on \fBignore_mounts\fR to work around denials for native ELF binaries; it is a performance control, not a permissive toggle.
+
+.PP
+Before adding entries to \fBignore_mounts\fR, administrators should:
+.RS 4
+.IP \[bu] 2
+Ensure each mount is truly \fIdata\-only\fR and is mounted with \fBnoexec\fR.
+.IP \[bu]
+Run the advisory check:
+.nf
+\f[C]
+fapolicyd-cli --check-ignore_mounts[=MOUNT]
+\f[R]
+.fi
+to verify the mount exists, confirm \fBnoexec\fR, and scan for files matching the \fB%languages\fR macro. The command reports findings and returns a non\-zero status when potentially executable content is detected.
+.IP \[bu]
+Reevaluate after workload changes; caches and logging trees evolve over time.
+.RE
+
+.PP
+Matching is by mount point path as shown in
+.BR /proc/mounts ;
+trailing slashes are normalized. Bind/overlay/NFS/FUSE mounts are matched by their mount point path (not device identifiers). When \fBallow_filesystem_mark=1\fR is set together with \fBignore_mounts\fR, the daemon refuses the configuration to avoid conflicting semantics.
 
 .SH "SEE ALSO"
 .BR fapolicyd (8),

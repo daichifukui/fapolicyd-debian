@@ -318,6 +318,44 @@ cause a hash to be calculated on the file being accessed. One trade-off would
 be to use size checking rather than sha256. This is not as secure, but it is
 an option if performance is problematic.
 
+## Use ignore_mounts with great care
+
+Starting with fapolicyd-1.3.8, there is a new performance option, ignore_mounts. ignore_mounts removes selected mount points from fanotify monitoring to reduce overhead on very busy filesystems (for example, cache or logging partitions). This improves performance **at the cost of visibility**: when a mount is ignored, fapolicyd does not see opens/reads from that tree and cannot apply policy decisions there.
+
+### When to consider it
+
++ High-churn **data-only** mounts where monitoring provides little value (e.g. cache directories, file/content serving directories, or dedicated logging partitions).
+
++ Workloads that are **well understood and controlled**, with correct ownership/permissions/SELinux labels and no expectation that content will be treated as code.
+
+### Risks
+
++ **Interpreter and plugin gaps**: Even with noexec, trusted interpreters (shell, Python, Java, Node.js, etc.) and applications that load plugins/bytecode may read and act on files from the ignored mount. Those accesses bypass fapolicyd because the mount is not watched.
+
++ **Policy blind spots**: Content copied into the ignored tree won’t be evaluated while it resides there and may only be detected after it moves to a monitored location.
+
++ **Coverage assumptions**: The root filesystem / is always monitored. Do not use ignore_mounts to work around denials for native ELF binaries; that is not its purpose.
+
+### Required guardrails
+
++ Each ignored mount **must** be mounted with noexec. This prevents direct ELF execve() from that mount. If noexec is missing, / is still monitored and the first observed event will be the runtime linker which will trigger the ld_so pattern detection which will deny access. Due to this certain denial, fapolicyd refuses to ignore mount points not mounted with noexec. Mounting with noexec does not mitigate interpreter/JIT/plugin scenarios.
+
++ **Advisory pre-check** before changing configuration:
+
+```
+    fapolicyd-cli --check-ignore_mounts[=MOUNT] [--verbose]
+```
+
+ This verifies the mount exists, confirms noexec, scans for files matching the %languages macro (interpreter-consumable content), reports findings, and returns non-zero when suspicious files are found so automation can gate configuration changes.
+
++ Add entries exactly as shown in the second column of /proc/mounts. Whitespace around comma-separated entries is ignored.
+
+### Conflicts and notes
+
++ / is always monitored.
+
++ Do not combine this option with allow_filesystem_mark=1; the daemon will refuse the configuration.
+
 
 MEMORY USAGE
 ------------
@@ -458,6 +496,8 @@ Starting with 1.1, fapolicyd-cli includes some diagnostic capabilities.
 | --check-status         | Output internal metrics kept by the daemon. (New in 1.1.4)                                                |
 | --check-trustdb        | Check the trustdb against the files on disk to look for mismatches that will cause problems at run time.  |
 | --check-watch_fs       | Check the mounted file systems against the watch_fs daemon config entry to determine if any file systems need to be added to the configuration.                                           |
+| --check-ignore_mounts  | Check the configured mounts that are ignored to see that they are mounted noexec and there are no suspicious files in the partition. (New in 1.4)                                       |
+| --test-filter          | Test a path to a file against the filter rules to determine if a file will be trusted. (New in 1.3.7)     |
 
 
 
@@ -493,15 +533,34 @@ This will show you which directories and file extensions are present like this:
    1622 /usr/lib64/R/library/base/help/*.html
 ```
 
+Another view that you may find handy is an aggregate roll up of the trust database:
+
+```
+fapolicyd-cli -D  | \
+awk '{split($2, a, "."); print a[length(a)]}' | \
+sort | uniq -c | sort -nr | less
+```
+
+Which gives a summary by type:
+
+```
+  17426 xz
+  13571 h
+  11734 html
+   7873 go
+   5598 json
+```
+
 This could give you the idea to get rid of the html files since there are a lot
 and they do not need to be considered trusted. Files that are in the trusted
 database should be known files that will get executed. See the fapolicyd-filter.conf
 man page for more information about writing filter rules.
 
-Lmdb is a very fast database. Normally it works fine. But it does not tolerate
-malformed databases. When this happens, it can segfault fapolicyd. The fix
-is to delete the database and restart the daemon. It will then rebuild the
-database and work as it should. To do this, run the following command:
+One last thing about the trustdb, lmdb is a very fast database. Normally it
+works fine. But it does not tolerate malformed databases. When this happens,
+it can segfault fapolicyd. The fix is to delete the database and restart
+the daemon. It will then rebuild the database and work as it should. To do
+this, run the following command:
 
 ```
 fapolicyd-cli --delete-db
@@ -547,6 +606,10 @@ which will dump which database the entry came from, path, size, and hash value.
 GUI
 ---
 If you need a GUI to create policy, manage trust, analyze policy, test policy, and deploy rules, you might want to checkout the [fapolicy-analyzer](https://github.com/ctc-oss/fapolicy-analyzer) project. RPM packages are in Fedora and EPEL.
+
+More Information
+----------------
+There are documents and unsupported tools that can help you understand fapolicyd and the fanotify API it depends on over in the [fapolicyd-extras repo](https://github.com/linux-application-whitelisting/fapolicyd-extras).
 
 FAQ
 ---

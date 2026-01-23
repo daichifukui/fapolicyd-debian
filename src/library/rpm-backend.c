@@ -37,6 +37,7 @@
 #include <unistd.h>
 #include <spawn.h>
 #include <fcntl.h>
+#include <errno.h>
 #include <rpm/rpmlib.h>
 #include <rpm/rpmts.h>
 #include <rpm/rpmmacro.h>
@@ -52,7 +53,6 @@
 #include "gcc-attributes.h"
 #include "fd-fgets.h"
 #include "fapolicyd-backend.h"
-#include "llist.h"
 
 #include "filter.h"
 #include "file.h"
@@ -61,7 +61,7 @@
 extern atomic_bool stop;
 
 int do_rpm_init_backend(void);
-int do_rpm_load_list(const conf_t *);
+int do_rpm_load_list(const conf_t *, int memfd);
 int do_rpm_destroy_backend(void);
 
 static int rpm_init_backend(void);
@@ -74,8 +74,8 @@ backend rpm_backend =
 	rpm_init_backend,
 	rpm_load_list,
 	rpm_destroy_backend,
-	/* list initialization */
-	{ 0, 0, NULL },
+	-1,
+	-1,
 };
 
 static rpmts ts = NULL;
@@ -128,13 +128,12 @@ static int get_next_file_rpm(void)
 	return 1;
 }
 
-static const char *get_file_name_rpm(void)
-{	// Copy is made because the linked list takes custody of it
-	// FIXME: if the linked list ever goes away, remove strdup
-	return strdup(rpmfiFN(fi));
+static inline const char *get_file_name_rpm(void)
+{
+	return rpmfiFN(fi);
 }
 
-static rpm_loff_t get_file_size_rpm(void)
+static inline rpm_loff_t get_file_size_rpm(void)
 {
 	return rpmfiFSize(fi);
 }
@@ -149,7 +148,7 @@ static char *get_sha256_rpm(int *len)
 
 	// This gets the binary form of the hash.
 	digest = rpmfiFDigest(fi, NULL, &tlen);
-	if (digest && len) // clip to sha512 size.
+	if (digest && tlen) // clip to sha512 size.
 		bytes2hex(sha, digest, tlen > SHA512_LEN ? SHA512_LEN : tlen);
 	else
 		sha[0] = 0;
@@ -186,6 +185,15 @@ static int is_config_rpm(void)
 	return 0;
 }
 
+/* Files with checksum excluded from %verify should be ignored */
+static int is_checksum_ignored_rpm(void)
+{
+	if (rpmfiVFlags(fi) & RPMVERIFY_FILEDIGEST) {
+		return 0;
+	}
+	return 1;
+}
+
 static void close_rpm(void)
 {
 	rpmfiFree(fi);
@@ -208,10 +216,9 @@ struct _hash_record {
 };
 
 #define BUFFER_SIZE 4096
-#define MAX_DELIMS 3
+#define MAX_DELIMS 3	// Trustdb has 4 fields - therefore 3 delimiters
 static int rpm_load_list(const conf_t *conf)
 {
-
 	// before the spawn
 	int sv[2];
 	if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) < 0) {
@@ -265,92 +272,55 @@ static int rpm_load_list(const conf_t *conf)
 		int memfd;
 		memcpy(&memfd, CMSG_DATA(c), sizeof memfd);
 
-		char buff[BUFFER_SIZE];
-		fd_fgets_state_t *st = fd_fgets_init();
+		// Mark entries unknown until a fresh snapshot is available.
+		rpm_backend.entries = -1;
 
-		// On any failure, fall back to descriptor based reads
-		struct stat sb;
-		if (fstat(memfd, &sb) == 0) {
-			void *base = mmap(NULL, sb.st_size, PROT_READ,
-					  MAP_PRIVATE, memfd, 0);
-
-			if (base != MAP_FAILED)
-				fd_setvbuf_r(st,base,sb.st_size,MEM_MMAP_FILE);
+		if (fcntl(memfd, F_SETFD, FD_CLOEXEC) == -1) {
+			char err_buff[BUFFER_SIZE];
+			msg(LOG_WARNING,
+			    "Failed to set CLOEXEC on rpm memfd (%s)",
+			    strerror_r(errno, err_buff, BUFFER_SIZE));
 		}
 
-		do {
-			int res = fd_fgets_r(st, buff, sizeof(buff), memfd);
-			if (res == -1) {
-				msg(LOG_ERR, "fd_fgets_r on memfd");
-				break;
-			} else if (res > 0) {
-				char *end  = strchr(buff, '\n');
+		// Pass the memfd to the backend representation
+		rpm_backend.memfd = memfd;
 
-				if (end == NULL) {
-					msg(LOG_ERR, "Too long line?");
-					continue;
-				}
-
-				int size = end - buff;
-				*end = '\0';
-
-				// its better to parse it from the end because
-				// there can be space in file name
-				int delims = 0;
-				char *delim = NULL;
-				for (int i = size-1 ; i >= 0 ; i--) {
-					if (isspace(buff[i])) {
-						delim = &buff[i];
-						delims++;
-					}
-					if (delims >= MAX_DELIMS) {
-						buff[i] = '\0';
-						break;
-					}
-				}
-
-				char *index = strdup(buff);
-				char *data = strdup(delim + 1);
-				if (!index || !data) {
-					free(index);
-					free(data);
-					continue;
-				}
-
-				list_append(&rpm_backend.list, index, data);
-			}
-		} while(!fd_fgets_eof_r(st));
-
-		fd_fgets_destroy(st); // calls munmap
-		close(memfd);
-		waitpid(pid, NULL, 0);
-	} else {
+		waitpid(pid, &status, 0);
+	} else
 		msg(LOG_ERR, "posix_spawn failed: %s\n", strerror(status));
-	}
 
 	posix_spawn_file_actions_destroy(&actions);
 
-	if (rpm_backend.list.count == 0) {
-		msg(LOG_DEBUG, "Recieved 0 files from rpmdb loader");
-		return 1;
+	int exit_rc = status;
+	if (status) {
+		if (WIFEXITED(status))
+			exit_rc = WEXITSTATUS(status);
+		else if (WIFSIGNALED(status))
+			exit_rc = 128 + WTERMSIG(status);
 	}
 
-	return 0;
+	if (exit_rc)
+		msg(LOG_ERR, "fapolicyd-rpm-loader exited with rc=%d", exit_rc);
+
+	return exit_rc;
 }
 
 // this function is used in fapolicyd-rpm-loader
 extern unsigned int debug_mode;
-int do_rpm_load_list(const conf_t *conf)
+int do_rpm_load_list(const conf_t *conf, int memfd)
 {
 	int rc;
 	unsigned int msg_count = 0;
 	unsigned int tsource = SRC_RPM;
 
-	// empty list before loading
-	list_empty(&rpm_backend.list);
-
 	// hash table
 	struct _hash_record *hashtable = NULL;
+	long entries = 0;
+
+	if (memfd < 0) {
+		msg(LOG_ERR, "Invalid memfd supplied to rpm loader");
+		return 1;
+	}
 
 	msg(LOG_INFO, "Loading rpmdb backend");
 	if ((rc = init_rpm())) {
@@ -376,44 +346,48 @@ int do_rpm_load_list(const conf_t *conf)
 			if (is_config_rpm())
 				continue;
 
-			// Get specific file information
-			const char *file_name = get_file_name_rpm();
-			if (file_name == NULL)
-				continue;
-
-			// should we drop a path?
-			filter_rc_t f_res = filter_check(file_name);
-			if (f_res != FILTER_ALLOW) {
-				free((void *)file_name);
-				if (f_res == FILTER_ERR_DEPTH)
-					return FILTER_ERR_DEPTH;
+			// We do not want any files excluded from verifying checksum in database
+			if (is_checksum_ignored_rpm()) {
 				continue;
 			}
+			// Get specific file information
+			const char *tmp = get_file_name_rpm();
+
+			// should we drop a path?
+			filter_rc_t f_res = filter_check(tmp);
+			if (f_res != FILTER_ALLOW) {
+				if (f_res == FILTER_ERR_DEPTH)
+					msg(LOG_WARNING,
+					    "filter nesting exceeds MAX_FILTER_DEPTH for %s; excluding",
+					    tmp);
+				continue;
+			}
+
+			const char *file_name = strdup(tmp);
+			if (file_name == NULL)
+				continue;
 
 			rpm_loff_t sz = get_file_size_rpm();
 			int len;
 			const char *sha = get_sha256_rpm(&len);
 			char *data;
 
-			// Note that some rpm builders have moved to
-			// SHA512. Originally this was to weed out SHA1.
-			// FIXME: This should be revisited to allow SHA512.
-			if (len != 64) {
-				// Limit this to 5 if production
-				if (debug_mode || msg_count++ < 5) {
-					msg(LOG_WARNING, "No SHA256 for %s",
-							    file_name);
-				}
-
-				// skip the entry if there is no sha256
+			// Filter out short digests when rpm_sha256_only is
+			// set. SHA256 and larger are unconditionally accepted.
+			if (len < (SHA256_LEN*2)) {
 				if (conf && conf->rpm_sha256_only) {
+					// Limit this to 5 if production
+					if (debug_mode || msg_count++ < 5)
+						msg(LOG_WARNING,
+						  "No acceptable digest for %s",
+						  file_name);
 					free((void *)file_name);
 					continue;
 				}
 			}
 
-			// We use asprintf here because the linked list
-			// takes custody of the memory and frees it later.
+			// We use asprintf here so that we can reuse existing
+			// cleanup paths and avoid manual buffer management.
 			if (asprintf(	&data,
 					DATA_FORMAT,
 					tsource,
@@ -432,14 +406,26 @@ int do_rpm_load_list(const conf_t *conf)
 
 				if (!rcd) {
 					rcd = (struct _hash_record*)
-					    malloc(sizeof(struct _hash_record));
+					     malloc(sizeof(struct _hash_record));
 					rcd->key = strdup(key);
 					HASH_ADD_KEYPTR( hh, hashtable,
 							 rcd->key,
 							 strlen(rcd->key),
-							 rcd );
-					list_append(&rpm_backend.list,
-						    file_name, data);
+							  rcd );
+					if (dprintf(memfd, "%s %s\n",
+						    file_name, data) < 0) {
+						msg(LOG_ERR,
+						    "dprintf failed writing %s to memfd (%s)",
+						    file_name,
+						    strerror(errno));
+						free((void*)file_name);
+						free((void*)data);
+						rc = 1;
+						goto out;
+					}
+					entries++;
+					free((void*)file_name);
+					free((void*)data);
 				} else {
 					free((void*)file_name);
 					free((void*)data);
@@ -450,23 +436,26 @@ int do_rpm_load_list(const conf_t *conf)
 		}
 	}
 
+	rc = 0;
+out:
 	close_rpm();
 
 	// cleaning up
 	struct _hash_record *item, *tmp;
 	HASH_ITER( hh, hashtable, item, tmp) {
-		HASH_DEL( hashtable, item );
+		   HASH_DEL( hashtable, item );
 		free((void*)item->key);
 		free((void*)item);
 	}
 
-	return 0;
+	if (rc == 0)
+		rpm_backend.entries = entries;
+
+	return rc;
 }
 
 static int rpm_init_backend(void)
 {
-	list_init(&rpm_backend.list);
-
 	return 0;
 }
 
@@ -482,21 +471,17 @@ int do_rpm_init_backend(void)
 		return 1;
 	}
 
-	list_init(&rpm_backend.list);
-
 	return 0;
 }
 
 static int rpm_destroy_backend(void)
 {
-	list_empty(&rpm_backend.list);
 	return 0;
 }
 
 // this function is used in fapolicyd-rpm-loader
 int do_rpm_destroy_backend(void)
 {
-	list_empty(&rpm_backend.list);
 	filter_destroy();
 	return 0;
 }

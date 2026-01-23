@@ -1,6 +1,6 @@
 /*
  * policy.c - functions that encapsulate the notion of a policy
- * Copyright (c) 2016,2019-24 Red Hat Inc.
+ * Copyright (c) 2016,2019-25 Red Hat Inc.
  * All Rights Reserved.
  *
  * This software may be freely redistributed and/or modified under the
@@ -28,6 +28,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <unistd.h>
 #include <errno.h>
 #include <string.h>
@@ -46,14 +47,19 @@
 #include "gcc-attributes.h"
 #include "string-util.h"
 #include "paths.h"
+#include "conf.h"
+#include "process.h"
 
-#define MAX_SYSLOG_FIELDS	21
-#define NGID_LIMIT		32
+#define MAX_SYSLOG_FIELDS	21	// Only 20 fields are defined for
+					// decision, permission, obj & subj
+#define NGID_LIMIT		32	// Limit buffer size allocated for
+					// subject to not waste memory
 
 static llist rules;
-static unsigned long allowed = 0, denied = 0;
+static atomic_ulong allowed = 0, denied = 0;
 static nvlist_t fields[MAX_SYSLOG_FIELDS];
 static unsigned int num_fields;
+static unsigned int syslog_proc_status_mask;
 
 extern atomic_bool stop;
 atomic_bool reload_rules = false;
@@ -73,7 +79,7 @@ static const nv_t table[] = {
 };
 
 extern unsigned int debug_mode;
-extern unsigned int permissive;
+extern conf_t config;
 
 #define MAX_DECISIONS (sizeof(table)/sizeof(table[0]))
 
@@ -96,6 +102,9 @@ static char *working_buffer = NULL;
 
 // This function returns 1 on success and 0 on failure
 static int parsing_obj;
+static void *fmemccpy(void* restrict dst, const void* restrict src, size_t n)
+	__attr_access((__write_only__, 1, 3))
+	__attr_access((__read_only__, 2, 3));
 static int lookup_field(const char *ptr)
 {
 	if (strcmp("rule", ptr) == 0) {
@@ -125,6 +134,25 @@ static int lookup_field(const char *ptr)
 				msg(LOG_ERR,
 				   "%s cannot be used in syslog_format", ptr);
 			} else {
+				// Opportunistically mark the fields that might
+				// be needed for logging so that we gather
+				// them all at once later.
+				switch (ret_val) {
+				case UID:
+				    syslog_proc_status_mask |= PROC_STAT_UID;
+				    break;
+				case PPID:
+				    syslog_proc_status_mask |= PROC_STAT_PPID;
+				    break;
+				case GID:
+				    syslog_proc_status_mask |= PROC_STAT_GID;
+				    break;
+				case COMM:
+				    syslog_proc_status_mask |= PROC_STAT_COMM;
+				    break;
+				default:
+				    break;
+				}
 				fields[num_fields].name = strdup(ptr);
 				fields[num_fields].item = ret_val;
 				goto success;
@@ -164,6 +192,7 @@ static int parse_syslog_format(const char *syslog_format)
 
 	num_fields = 0;
 	parsing_obj = 0;
+	syslog_proc_status_mask = 0;
 	tformat = strdup(syslog_format);
 
 	// Must be delimited by comma
@@ -181,24 +210,24 @@ static int parse_syslog_format(const char *syslog_format)
 
 int dec_name_to_val(const char *name)
 {
-        unsigned int i = 0;
-        while (i < MAX_DECISIONS) {
-                if (strcmp(name, table[i].name) == 0)
-                        return table[i].value;
-                i++;
-        }
-        return -1;
+	unsigned int i = 0;
+	while (i < MAX_DECISIONS) {
+		if (strcmp(name, table[i].name) == 0)
+			return table[i].value;
+		i++;
+	}
+	return -1;
 }
 
 static const char *dec_val_to_name(unsigned int v)
 {
 	unsigned int i = 0;
-        while (i < MAX_DECISIONS) {
+	while (i < MAX_DECISIONS) {
 		if (v == table[i].value)
 	                return table[i].name;
 		i++;
 	}
-        return NULL;
+	return NULL;
 }
 
 static FILE *open_file(void)
@@ -218,25 +247,25 @@ static FILE *open_file(void)
 		}
 	}
 
-    struct stat sb;
-    if (fstat(fd, &sb)) {
-        msg(LOG_ERR, "Failed to stat rule file %s", strerror(errno));
-        close(fd);
-        return NULL;
-    }
+	struct stat sb;
+	if (fstat(fd, &sb)) {
+		msg(LOG_ERR, "Failed to stat rule file %s", strerror(errno));
+		close(fd);
+		return NULL;
+	}
 
-    char *sha_buf = get_hash_from_fd2(fd, sb.st_size, 1);
-    if (sha_buf) {
-        msg(LOG_INFO, "Ruleset identity: %s", sha_buf);
-        free(sha_buf);
-    } else {
-        msg(LOG_WARNING, "Failed to hash rule identity %s", strerror(errno));
-    }
+	char *sha_buf = get_hash_from_fd2(fd, sb.st_size, FILE_HASH_ALG_SHA256);
+	if (sha_buf) {
+		msg(LOG_INFO, "Ruleset identity: %s", sha_buf);
+		free(sha_buf);
+	} else {
+		msg(LOG_WARNING, "Failed to hash rule identity %s",
+		    strerror(errno));
+	}
 
-    f = fdopen(fd, "r");
+	f = fdopen(fd, "r");
 	if (f == NULL) {
-		msg(LOG_ERR, "Error - fdopen failed (%s)",
-			strerror(errno));
+		msg(LOG_ERR, "Error - fdopen failed (%s)", strerror(errno));
 	}
 
 	return f;
@@ -323,6 +352,11 @@ void destroy_rules(void)
 		free(working_buffer);
 }
 
+unsigned int policy_get_syslog_proc_status_mask(void)
+{
+	return syslog_proc_status_mask;
+}
+
 void set_reload_rules(void)
 {
 	reload_rules = true;
@@ -398,18 +432,20 @@ static char *format_value(int item, unsigned int num, decision_t results,
 				str = tmp;
 			}
 
-			if (asprintf(&out, "%s", str ? str : "??") < 0) {
+			if (asprintf(&out, "%s", str ? str : "??") < 0)
 				out = NULL;
-				free(tmp);
-			}
+
 			free(tmp);
 		} else
 		    if (asprintf(&out, "%d", obj ? (obj->val ? 1 : 0) : 9) < 0)
 				out = NULL;
 	} else {
 		subject_attr_t *subj = get_subj_attr(e, item);
-		if (item < GID) {
-			if (asprintf(&out, "%d", subj ? subj->val : -2) < 0)
+		if (item == PID || item == PPID) {
+			if (asprintf(&out, "%d", subj ? subj->pid : 0) < 0)
+				out = NULL;
+		} else if (item < GID) {
+			if (asprintf(&out, "%u", subj ? subj->uval : 0) < 0)
 				out = NULL;
 		} else if (item >= COMM) {
 			char * str = subj ? subj->str : "?";
@@ -438,12 +474,15 @@ static char *format_value(int item, unsigned int num, decision_t results,
 				           avl_first(&i, &(subj->set->tree));
 				           grp && cnt < NGID_LIMIT;
 					   grp=(avl_int_data_t *)avl_next(&i)) {
-					if (ptr == out)
+					if (ptr == out) {
 						snprintf(buf, sizeof(buf),
-							 "%d", grp->num);
-					else
+							 "%llu",
+						  (unsigned long long)grp->num);
+					} else {
 						snprintf(buf, sizeof(buf),
-							 ",%d", grp->num);
+							 ",%llu",
+						  (unsigned long long)grp->num);
+					}
 					ptr = stpcpy(ptr, buf);
 					cnt++;
 				}
@@ -457,9 +496,9 @@ static char *format_value(int item, unsigned int num, decision_t results,
 // This is like memccpy except it returns the pointer to the NIL byte so
 // that we are positioned for the next concatenation. Also, since we know
 // we are always looking for NIL, just hard code it.
-static void *fmemccpy(void* restrict dst, const void* restrict src, ssize_t n)
+static void *fmemccpy(void* restrict dst, const void* restrict src, size_t n)
 {
-	if (n <= 0)
+	if (n == 0)
 		return dst;
 
 	const char *s = src;
@@ -473,11 +512,12 @@ static void *fmemccpy(void* restrict dst, const void* restrict src, ssize_t n)
 }
 
 
-static void log_it2(unsigned int num, decision_t results, event_t *e)
+static void log_it(unsigned int num, decision_t results, event_t *e)
 {
 	int mode = results & SYSLOG ? LOG_INFO : LOG_DEBUG;
 	unsigned int i;
-	int dsize;
+	size_t dsize;
+	ptrdiff_t written;
 	char *p1, *p2, *val;
 
 	if (working_buffer == NULL) {
@@ -495,16 +535,30 @@ static void log_it2(unsigned int num, decision_t results, event_t *e)
 		if (dsize < WB_SIZE) {
 			// This is skipped first pass, p1 is initialized below
 			p2 = fmemccpy(p1, " ", dsize);
-			dsize -= p2 - p1;
+			written = p2 - p1;
+			if ((size_t)written > dsize)
+				break;
+			dsize -= (size_t)written;
 		}
 		p1 = fmemccpy(p2, fields[i].name, dsize);
-		dsize -= p1 - p2;
+		written = p1 - p2;
+		if ((size_t)written > dsize)
+			break;
+		dsize -= (size_t)written;
 		if (fields[i].item != F_COLON) {
 			p2 = fmemccpy(p1, "=", dsize);
-			dsize -= p2 - p1;
+			written = p2 - p1;
+			if ((size_t)written > dsize)
+				break;
+			dsize -= (size_t)written;
 			val = format_value(fields[i].item, num, results, e);
 			p1 = fmemccpy(p2, val ? val : "?", dsize);
-			dsize -= p1 - p2;
+			written = p1 - p2;
+			if ((size_t)written > dsize) {
+				free(val);
+				break;
+			}
+			dsize -= (size_t)written;
 			free(val);
 		}
 	}
@@ -520,7 +574,7 @@ decision_t process_event(event_t *e)
 	/* populate the event struct and iterate over the rules */
 	rules_first(&rules);
 	lnode *r = rules_get_cur(&rules);
-	int cnt = 0;
+	//int cnt = 0;
 	while (r) {
 		//msg(LOG_INFO, "process_event: rule %d", cnt);
 		results = rule_evaluate(r, e);
@@ -528,13 +582,13 @@ decision_t process_event(event_t *e)
 		if (results != NO_OPINION)
 			break;
 		r = rules_next(&rules);
-		cnt++;
+		//cnt++;
 	}
 
 	// Output some information if debugging on or syslogging requested
 	if ( (results & SYSLOG) || (debug_mode == 1) ||
 	     (debug_mode > 1 && (results & DENY)) )
-		log_it2(r ? r->num : 0xFFFFFFFF, results, e);
+		log_it(r ? r->num : 0xFFFFFFFF, results, e);
 
 	// Record which rule (rules are 1 based when listed by the cli tool)
 	if (r)
@@ -594,9 +648,9 @@ void reply_event(int fd, const struct fanotify_event_metadata *metadata,
 			f.a.rule_number = 0;
 
 		// Subj trust is rare. See if we have it.
-		if (e && (sn = subject_access(e->s, SUBJ_TRUST))) {
-			f.a.subj_trust = sn->val;
-		} else
+		if (e && (sn = subject_access(e->s, SUBJ_TRUST)))
+			f.a.subj_trust = sn->uval;
+		else
 			f.a.subj_trust = 2;
 		// All objects have a trust value
 		if (e && (obj = get_obj_attr(e, OBJ_TRUST))) {
@@ -630,9 +684,9 @@ void make_policy_decision(const struct fanotify_event_metadata *metadata,
 	}
 
 	if ((decision & DENY) == DENY)
-		denied++;
+		atomic_fetch_add_explicit(&denied, 1, memory_order_relaxed);
 	else
-		allowed++;
+		atomic_fetch_add_explicit(&allowed, 1, memory_order_relaxed);
 
 	if (metadata->mask & mask) {
 		// if in debug mode, do not allow audit events
@@ -641,7 +695,7 @@ void make_policy_decision(const struct fanotify_event_metadata *metadata,
 
 		// If permissive, always allow and honor the audit bit
 		// if not in debug mode
-		if (permissive)
+		if (config.permissive)
 			reply_event(fd, metadata,FAN_ALLOW | (decision & AUDIT),
 					&e);
 		else
@@ -653,13 +707,13 @@ void make_policy_decision(const struct fanotify_event_metadata *metadata,
 
 unsigned long getAllowed(void)
 {
-	return allowed;
+	return atomic_load_explicit(&allowed, memory_order_relaxed);
 }
 
 
 unsigned long getDenied(void)
 {
-	return denied;
+	return atomic_load_explicit(&denied, memory_order_relaxed);
 }
 
 
