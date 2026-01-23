@@ -39,13 +39,14 @@
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/mman.h>
+#include <ctype.h>	/* isspace() */
 
 #include "database.h"
 #include "message.h"
-#include "llist.h"
 #include "file.h"
 #include "fd-fgets.h"
-
+#include "string-util.h"
 #include "fapolicyd-backend.h"
 #include "backend-manager.h"
 #include "gcc-attributes.h"
@@ -56,7 +57,10 @@
 enum { READ_DATA, READ_TEST_KEY, READ_DATA_DUP };
 typedef enum { DB_NO_OP, ONE_FILE, RELOAD_DB, FLUSH_CACHE, RELOAD_RULES } db_ops_t;
 #define BUFFER_SIZE 4096
-#define MEGABYTE	(1024*1024)
+#define MEGABYTE    (1024*1024)
+#define MAX_DELIMS  3	// Trustdb has 4 fields - therefore 3 delimiters
+#define DEFAULT_DB_MAX_SIZE_MB 100
+#define WRITE_DB_MAP_FULL 6
 
 // Local variables
 static MDB_env *env;
@@ -68,15 +72,40 @@ static const char *db = DB_NAME;
 static int lib_symlink=0, lib64_symlink=0, bin_symlink=0, sbin_symlink=0;
 static struct pollfd ffd[1] =  { {0, 0, 0} };
 static integrity_t integrity;
-static atomic_int reload_db = 0;
+static atomic_bool reload_db = false;
+/*
+ * IMA mismatch logging policy: five LOG_ERR entries, five LOG_CRIT entries,
+ * one silence notice, then suppression to protect syslog from floods.
+ */
+static unsigned int ima_mismatch_err_budget = 5;
+static unsigned int ima_mismatch_crit_budget = 5;
+static int ima_mismatch_silenced;
 
 static pthread_t update_thread;
+static int update_thread_created;
 static pthread_mutex_t update_lock;
 static pthread_mutex_t rule_lock;
+
+/*
+ * lmdb_record - Parsed representation of a single LMDB value payload.
+ * @tsource: Trust source identifier stored alongside the record.
+ * @size: Expected file size for integrity verification.
+ * @digest: Hex encoded digest string extracted from the LMDB record.
+ * @digest_len: Cached length of the @digest field for comparisons.
+ * @alg: Inferred digest algorithm. RPM entries may carry multiple algorithms
+ *       while other backends default to SHA256 for backward compatibility.
+ */
+struct lmdb_record {
+	unsigned int tsource;
+	off_t size;
+	char digest[FILE_DIGEST_STRING_MAX];
+	file_hash_alg_t alg;
+};
 
 // Local functions
 static void *update_thread_main(void *arg);
 static int update_database(conf_t *config);
+static int write_db(const char *idx, const char *data) __wur;
 
 // External variables
 extern atomic_bool stop;
@@ -168,6 +197,148 @@ int preconstruct_fifo(const conf_t *config)
 	return 0;
 }
 
+unsigned get_default_db_max_size(void)
+{
+	return DEFAULT_DB_MAX_SIZE_MB; /* 100 MiB baseline */
+}
+
+/* autosize_database – compute new map size when utilisation drifts
+ * @config: active daemon configuration, db_max_size is updated in‑place
+ * Returns 1 when the map size was modified, 0 otherwise.  On error the
+ * function leaves db_max_size untouched and logs a single warning. */
+static int autosize_database(conf_t *config)
+{
+	MDB_env		*tmp_env = NULL;
+	MDB_envinfo	 info;
+	MDB_stat	 stat;
+	MDB_txn		*txn = NULL;
+	MDB_dbi		 dbi_tmp;
+	int		 changed = 0;
+
+	/* Open the existing env read‑only so stats reflect current use */
+	if (mdb_env_create(&tmp_env) || mdb_env_set_maxdbs(tmp_env, 2) ||
+				mdb_env_open(tmp_env, DB_DIR, MDB_RDONLY, 0)) {
+			msg(LOG_WARNING,
+			    "autosize: could not inspect LMDB – keeping %u MiB",
+			    config->db_max_size);
+			if (tmp_env)
+				mdb_env_close(tmp_env);
+			return 0;
+	}
+
+	if (mdb_env_info(tmp_env, &info)) {
+		msg(LOG_WARNING,
+		    "autosize: mdb_env_info failed – keeping %u MiB",
+		    config->db_max_size);
+		mdb_env_close(tmp_env);
+		return 0;
+	}
+
+	if (mdb_txn_begin(tmp_env, NULL, MDB_RDONLY, &txn)) {
+		msg(LOG_WARNING,
+		    "autosize: cannot open LMDB transaction – keeping %u MiB",
+		    config->db_max_size);
+		mdb_env_close(tmp_env);
+		return 0;
+	}
+
+	if (mdb_dbi_open(txn, DB_NAME, 0, &dbi_tmp)) {
+		msg(LOG_WARNING,
+		    "autosize: cannot open trust database – keeping %u MiB",
+		    config->db_max_size);
+		mdb_txn_abort(txn);
+		mdb_env_close(tmp_env);
+		return 0;
+	}
+
+	if (mdb_stat(txn, dbi_tmp, &stat)) {
+		msg(LOG_WARNING,
+		    "autosize: mdb_stat failed – keeping %u MiB",
+		    config->db_max_size);
+		mdb_txn_abort(txn);
+		mdb_env_close(tmp_env);
+		return 0;
+	}
+
+	unsigned long page_sz = stat.ms_psize; /* LMDB page size */
+	if (!page_sz)
+		page_sz = 4096;
+	unsigned long used_pg = stat.ms_branch_pages + stat.ms_leaf_pages +
+				stat.ms_overflow_pages;
+	unsigned long max_pg = info.me_mapsize / page_sz;
+	unsigned long util_pct = max_pg ? (100 * used_pg) / max_pg : 0;
+
+	/* Empty DB or stat glitch – leave for next start‑up */
+	if (used_pg == 0 || util_pct == 0) {
+		msg(LOG_INFO,
+    "autosize: empty DB – delaying resize until populated (current %u MiB)",
+		    config->db_max_size);
+		mdb_txn_abort(txn);
+		mdb_env_close(tmp_env);
+		return 0;
+	}
+
+	/* Calculate target pages for ~75 % utilization */
+	unsigned long target_pg = (used_pg * 100) / 75;
+
+	/* Determine grow/shrink thresholds (±10 %) */
+	unsigned long grow_thresh   = (max_pg * 85) / 100; /* >85 % */
+	unsigned long shrink_thresh = (max_pg * 65) / 100; /* <65 % */
+
+	if (used_pg > grow_thresh || used_pg < shrink_thresh) {
+		/* Round to whole LMDB pages and at least +1 page */
+		unsigned long new_pg = target_pg + 1;
+		size_t new_mapsize   = (size_t)new_pg * (size_t)page_sz;
+
+		unsigned new_mb = (new_mapsize + MEGABYTE - 1) / MEGABYTE;
+
+		if (new_mb != config->db_max_size) {
+			msg(LOG_INFO,
+	    "autosize: utilisation %lu%%, resizing map %u→%u MiB (entries=%lu)",
+			    util_pct, config->db_max_size, new_mb,
+			    stat.ms_entries);
+			config->db_max_size = new_mb;
+			changed = 1;
+		}
+	} else {
+		msg(LOG_INFO,
+		  "autosize: utilisation %lu%% within 65‑85 %%, keeping %u MiB",
+		  util_pct, config->db_max_size);
+	}
+
+	mdb_txn_abort(txn);
+	mdb_env_close(tmp_env);
+	return changed;
+}
+
+/* Grow the live LMDB map after encountering MDB_MAP_FULL during rebuilds.
+ * @config: active daemon configuration updated in place on success
+ * Returns 0 when the map was expanded, otherwise 1.
+ */
+static int grow_map_after_full(conf_t *config)
+{
+	unsigned long old_mb = config->db_max_size;
+	unsigned long new_mb = old_mb + (old_mb / 4);
+
+	if (new_mb <= old_mb)
+		new_mb++;
+
+	int rc = mdb_env_set_mapsize(env, new_mb * MEGABYTE);
+	if (rc) {
+		msg(LOG_ERR,
+		    "autosize: failed to grow trust DB to %lu MiB (%s)",
+		    new_mb, mdb_strerror(rc));
+		return 1;
+	}
+
+	config->db_max_size = new_mb;
+	msg(LOG_INFO,
+	    "autosize: trust DB full at %lu MiB – grew to %lu MiB, retrying rebuild",
+	    old_mb, new_mb);
+
+	return 0;
+}
+
 
 static int init_db(const conf_t *config)
 {
@@ -175,21 +346,39 @@ static int init_db(const conf_t *config)
 #ifndef DEBUG
 	flags |= MDB_WRITEMAP;
 #endif
-	if (mdb_env_create(&env))
+	if (mdb_env_create(&env)) {
+		/* env not allocated on failure, but ensure it's NULL */
+		env = NULL;
 		return 1;
+	}
 
-	if (mdb_env_set_maxdbs(env, 2))
+	if (mdb_env_set_maxdbs(env, 2)) {
+		/* Clean up environment on failure */
+		mdb_env_close(env);
+		env = NULL;
 		return 2;
+	}
 
-	if (mdb_env_set_mapsize(env, config->db_max_size*MEGABYTE))
+	if (mdb_env_set_mapsize(env, config->db_max_size*MEGABYTE)) {
+		/* Clean up environment on failure */
+		mdb_env_close(env);
+		env = NULL;
 		return 3;
+	}
 
-	if (mdb_env_set_maxreaders(env, 4))
+	if (mdb_env_set_maxreaders(env, 4)) {
+		/* Clean up environment on failure */
+		mdb_env_close(env);
+		env = NULL;
 		return 4;
+	}
 
 	int rc = mdb_env_open(env, data_dir, flags, 0660);
 	if (rc) {
 		msg(LOG_ERR, "env_open error: %s", mdb_strerror(rc));
+		/* Clean up environment on failure */
+		mdb_env_close(env);
+		env = NULL;
 		return 5;
 	}
 
@@ -232,7 +421,7 @@ static void close_db(int do_report)
 	mdb_env_close(env);
 }
 
-static void check_db_size(void)
+static void check_db_size(const conf_t *config)
 {
 	MDB_envinfo st;
 
@@ -248,9 +437,25 @@ static void check_db_size(void)
 	mdb_env_info(env, &st);
 	max_pages = st.me_mapsize / size;
 	unsigned long percent = max_pages ? (100*pages)/max_pages : 0;
-	if (percent > 80)
-		msg(LOG_WARNING, "Trust database at %lu%% capacity - "
-		   "might want to increase db_max_size setting", percent);
+	if (percent > 85) {
+		if (config->do_audit_db_sizing)
+			msg(LOG_WARNING, "Trust database at %lu%% capacity - "
+			    "map will grow automatically on next rebuild",
+			    percent);
+		else
+			msg(LOG_WARNING, "Trust database at %lu%% capacity - "
+			   "might want to increase db_max_size setting",
+			   percent);
+	} else if (percent < 65) {
+		if (config->do_audit_db_sizing)
+			msg(LOG_WARNING, "Trust database at %lu%% capacity - "
+			    "map will shrink automatically on next rebuild",
+			    percent);
+		else
+			msg(LOG_WARNING, "Trust database at %lu%% capacity - "
+			    "might consider shrinking the size to save space",
+			    percent);
+	}
 }
 
 void database_report(FILE *f)
@@ -286,6 +491,124 @@ static void abort_transaction(MDB_txn *txn)
 	dbi_init = 0;
 }
 
+/*
+ * Fast parser for one LMDB record line: "<tsource> <size> <hex-digest>".
+ * Returns 0 on success, 1 on malformed input or overflow.
+ */
+static int lmdb_scan_record(const char *rec, unsigned int *tsource,
+			    off_t *size, char *digest)
+{
+	const char *p = rec;
+	char *end;
+
+	/* --- tsource -------------------------------------------------- */
+	errno = 0;
+	unsigned long v = strtoul(p, &end, 10);
+	if (end == p || errno == ERANGE)
+		return 1;
+	*tsource = (unsigned int)v;
+
+	/* skip whitespace */
+	p = end;
+	while (isspace((unsigned char)*p))
+		p++;
+
+	/* --- size ----------------------------------------------------- */
+	errno = 0;
+#if SIZE_MAX >= (1ULL << 32)
+	unsigned long long sval = strtoull(p, &end, 10);
+	if (end == p || errno == ERANGE)
+		return 1;
+	*size = (off_t)sval;
+#else
+	unsigned long sval = strtoul(p, &end, 10);
+	if (end == p || errno == ERANGE)
+		return 1;
+	*size = (off_t)sval;
+#endif
+
+	/* skip whitespace */
+	p = end;
+	while (isspace((unsigned char)*p))
+		p++;
+
+	/* --- digest --------------------------------------------------- */
+	size_t len = 0;
+	while (p[len] && !isspace((unsigned char)p[len]))
+		len++;
+	if (len == 0 || len >= FILE_DIGEST_STRING_MAX)
+		return 1;
+
+	memcpy(digest, p, len);
+	digest[len] = '\0';
+	return 0;
+}
+
+/*
+ * parse_lmdb_record - Convert a serialized LMDB entry into structured data.
+ * @record: Raw string pulled from the LMDB value.
+ * @parsed: Output structure populated on success.
+ *
+ * Returns 0 when the record can be decoded, or 1 on parse/validation errors.
+ * The algorithm is inferred from the stored digest length, but legacy
+ * fragments without an algorithm hint still fall back to SHA256 so older
+ * entries remain valid.
+ */
+static int parse_lmdb_record(const char *record, struct lmdb_record *parsed)
+{
+	if (lmdb_scan_record(record, &parsed->tsource,
+			     &parsed->size, parsed->digest))
+		return 1;
+
+	/* Fast-path: identify the algorithm without a full-string strlen */
+	parsed->alg = file_hash_alg_fast(parsed->digest);
+	if (parsed->alg == FILE_HASH_ALG_NONE)
+		parsed->alg = FILE_HASH_ALG_SHA256;     /* legacy fallback */
+
+	size_t digest_len = file_hash_length(parsed->alg) * 2;
+	if (digest_len == 0 || digest_len >= FILE_DIGEST_STRING_MAX)
+		return 1;
+
+	return 0;
+}
+
+/*
+ * log_ima_mismatch - Rate-limit diagnostics when IMA measurements disagree.
+ * @path: file path associated with the mismatch.
+ * @record_alg: algorithm stored in metadata backing the trust database.
+ * @ima_alg: algorithm parsed from the security.ima digest-ng header.
+ */
+static void log_ima_mismatch(const char *path, file_hash_alg_t record_alg,
+			      file_hash_alg_t ima_alg)
+{
+	const char *meta = file_hash_alg_name(record_alg);
+	const char *ima = file_hash_alg_name(ima_alg);
+
+	if (ima_mismatch_silenced)
+		return;
+
+	if (ima_mismatch_err_budget) {
+		ima_mismatch_err_budget--;
+		msg(LOG_ERR,
+			"IMA digest mismatch for %s (metadata %s, xattr %s)",
+			path, meta ? meta : "unknown",
+			ima ? ima : "unknown");
+		return;
+	}
+
+	if (ima_mismatch_crit_budget) {
+		ima_mismatch_crit_budget--;
+		msg(LOG_CRIT,
+		    "IMA digest mismatch for %s (metadata %s, xattr %s)",
+		    path, meta ? meta : "unknown",
+		    ima ? ima : "unknown");
+		return;
+	}
+
+	msg(LOG_NOTICE,
+	    "IMA digest mismatch logging silenced after repeated reports");
+	ima_mismatch_silenced = 1;
+}
 
 /*
  * Convert path to a hash value. Used when the path exceeds the LMDB key
@@ -312,9 +635,15 @@ static char *path_to_hash(const char *path, const size_t path_len)
 
 
 /*
- * path - key
- * status, file size, sha256 hash - data
- * status means if data is confirmed: unknown, yes, no
+ * write_db - Persist a single trust record into the LMDB database.
+ * @idx: Path string used as the key for the record. When the path exceeds
+ *       the LMDB key size limit the function hashes the path before storage.
+ * @data: Serialized metadata for the path. The buffer contains the integrity
+ *        status, file size, and SHA256 hash sourced from the backend loaders.
+ *
+ * Returns 0 on success, or an error code describing the stage that failed:
+ * 1 when the transaction cannot start, 2 on dbi open failure, 3 if mdb_put
+ * reports an error, 4 if mdb_txn_commit fails, and 5 when key hashing fails.
  */
 static int write_db(const char *idx, const char *data)
 {
@@ -332,7 +661,8 @@ static int write_db(const char *idx, const char *data)
 		return 2;
 	}
 
-	len = strlen(idx);
+	// Only scan enough to make a decision
+	len = strnlen(idx, MDB_maxkeysize+1);
 	if (len > MDB_maxkeysize) {
 		hash = path_to_hash(idx, len);
 		if (hash == NULL) {
@@ -351,13 +681,13 @@ static int write_db(const char *idx, const char *data)
 	if ((rc = mdb_put(txn, dbi, &key, &value, 0))) {
 		msg(LOG_ERR, "%s", mdb_strerror(rc));
 		abort_transaction(txn);
-		ret_val = 3;
+		ret_val = (rc == MDB_MAP_FULL) ? WRITE_DB_MAP_FULL : 3;
 		goto out;
 	}
 
 	if ((rc = mdb_txn_commit(txn))) {
 		msg(LOG_ERR, "%s", mdb_strerror(rc));
-		ret_val = 4;
+		ret_val = (rc == MDB_MAP_FULL) ? WRITE_DB_MAP_FULL : 4;
 		goto out;
 	}
 
@@ -457,7 +787,8 @@ static char *lt_read_db(const char *index, int operation, int *error)
 	*error = 1; // Assume an error
 
 	// If the path is too long, convert to a hash
-	len = strlen(index);
+	// Only scan enough to make a decision
+	len = strnlen(index, MDB_maxkeysize+1);
 	if (len > MDB_maxkeysize) {
 		hash = path_to_hash(index, len);
 		if (hash == NULL)
@@ -615,26 +946,139 @@ static int delete_all_entries_db()
 	return 0;
 }
 
+/*
+ * do_memfd_update - Populate the LMDB trust database from a backend memfd.
+ *
+ * Returns 0 when all records write successfully, 1 when the first non-zero
+ * write_db error encountered during the traversal of backend items.
+ */
+int do_memfd_update(int memfd, long *entries)
+{
+	int rc = 0;
+	*entries = 0;
+	struct stat sb;
+	char buff[BUFFER_SIZE];
+	fd_fgets_state_t *st = fd_fgets_init();
 
-static int create_database(int with_sync)
+	if (st == NULL) {
+		msg(LOG_ERR, "Failed to initialize buffered memfd reader");
+		return 1;
+	}
+
+	// On any failure, fall back to descriptor based reads
+	lseek(memfd, 0, SEEK_SET); /* rewind in case */
+	if (fstat(memfd, &sb) == 0) {
+		void *base = mmap(NULL, sb.st_size, PROT_READ,
+				  MAP_PRIVATE, memfd, 0);
+		if (base != MAP_FAILED)
+			fd_setvbuf_r(st,base,sb.st_size,MEM_MMAP_FILE);
+	}
+
+	do {
+		int res = fd_fgets_r(st, buff, sizeof(buff), memfd);
+		if (res == -1) {
+			msg(LOG_ERR, "fd_fgets_r on memfd (%s)",
+			    strerror(errno));
+			rc = 1;
+			break;
+		} else if (res > 0) {
+			(*entries)++;
+			char *end = fapolicyd_strnchr(buff, '\n', BUFFER_SIZE);
+			if (end == NULL) {
+				msg(LOG_ERR, "Too long line?");
+				continue;
+			}
+			int size = end - buff;
+			*end = '\0';
+
+			// its better to parse it from the end because
+			// there can be space in file name
+			int delims = 0;
+			char *delim = NULL;
+			for (int i = size-1 ; i >= 0 ; i--) {
+				if (isspace(buff[i])) {
+					delim = &buff[i];
+					delims++;
+				}
+				if (delims >= MAX_DELIMS) {
+					buff[i] = '\0';
+					break;
+				}
+			}
+
+			if (delim == NULL) //bad line ? should never happen
+				continue;
+
+			//            index, data
+			res = write_db(buff, delim + 1);
+			if (res) {
+				msg(LOG_ERR,
+				    "Error (%d) writing key=\"%s\" data=\"%s\"",
+				    res, (const char*)buff,
+				    (const char*)delim + 1);
+				if (rc == 0)
+					rc = res;
+				if (res == WRITE_DB_MAP_FULL)
+					break;
+			}
+		}
+	} while (!fd_fgets_eof_r(st) && !stop);
+
+	fd_fgets_destroy(st); // calls munmap, memfd is closed by backend_close
+
+	return rc;
+}
+
+/*
+ * create_database - Populate the LMDB trust database from loaded backends.
+ * @with_sync: Non-zero forces an mdb_env_sync call to flush data immediately
+ *             after populating the records. A zero value leaves flushing to
+ *             the environment's normal durability policy.
+ *
+ * Each backend in the manager exposes its cached data through a memfd
+ * snapshot. The function iterates over every backend entry and imports records
+ * using do_memfd_update. Processing stops early when the global stop flag
+ * becomes true.
+ *
+ * Returns 0 when no backend reports an error and stop is not signaled.
+ * Non-zero indicates that processing was interrupted or that a helper
+ * reported a failure while storing records. Helper routines log detailed
+ * errors.
+ */
+static int create_database(int with_sync, conf_t *config)
 {
 	msg(LOG_INFO, "Creating trust database");
 	int rc = 0;
+	int retries = 0;
 
-	for (backend_entry *be = backend_get_first() ; be != NULL && !stop ;
-							be = be->next ) {
-		msg(LOG_INFO,"Loading trust data from %s backend",
-							be->backend->name);
-
-		list_item_t *item = list_get_first(&be->backend->list);
-		for (; item != NULL && !stop; item = item->next) {
-			if ((rc = write_db(item->index, item->data)))
-				msg(LOG_ERR,
-				    "Error (%d) writing key=\"%s\" data=\"%s\"",
-				    rc, (const char*)item->index,
-				    (const char*)item->data);
+	for (;;) {
+		for (backend_entry *be = backend_get_first();
+		     be != NULL && !stop; be = be->next ) {
+			msg(LOG_INFO, "Loading trust data from %s backend",
+			    be->backend->name);
+			if (be->backend->memfd != -1) {
+				rc = do_memfd_update(be->backend->memfd,
+				     &be->backend->entries);
+				if (rc)
+					msg(LOG_ERR,
+					    "Failed to import trust data from %s backend",
+					    be->backend->name);
+			}
 		}
+
+		if (rc == WRITE_DB_MAP_FULL &&
+		    config->do_audit_db_sizing && retries == 0) {
+			if (grow_map_after_full(config) == 0 &&
+			    delete_all_entries_db() == 0) {
+				retries++;
+				rc = 0;
+				continue;
+			}
+		}
+
+		break;
 	}
+
 	if (stop)
 		return 1;
 
@@ -643,15 +1087,21 @@ static int create_database(int with_sync)
 		mdb_env_sync(env, 1);
 
 	// Check if database is getting full and warn
-	check_db_size();
+	check_db_size(config);
 
 	return rc;
 }
 
 
-// 1 -> data match
-// 0 -> not found
-// matched -> returns index of the matched duplicate
+/*
+ * check_data_presence - Look up an LMDB record and compare its stored data.
+ * @index: Key used for the LMDB lookup.
+ * @data: Data string expected to be present for the key.
+ * @matched: Updated with the number of duplicate records inspected.
+ *
+ * Returns 1 when an exact match is discovered, or 0 if the supplied data
+ * cannot be located. Errors encountered by lt_read_db are logged separately.
+ */
 static int check_data_presence(const char * index, const char * data, int * matched)
 {
 	int found = 0;
@@ -690,79 +1140,162 @@ static int check_data_presence(const char * index, const char * data, int * matc
 	return found;
 }
 
-
+long backend_added_entries = 0;
 /*
- * This function will compare the backend database against our copy
- * of the database. It returns a 1 if they do not match, 0 if they do
- * match, and -1 if there is an error.
+ * check_from_memfd - Compare backend memfd contents with the LMDB database.
+ * @memfd: File descriptor providing newline-delimited backend records.
+ * @entries: Location where the number of processed records is stored.
+ *
+ * Returns the number of discrepancies discovered between backend data and
+ * the local LMDB copy while incrementing backend_added_entries for newly
+ * observed records. Logs diagnostic information for missing or mismatched
+ * entries.
  */
-static int check_database_copy(void)
+long check_from_memfd(int memfd, long *entries)
 {
-	msg(LOG_INFO, "Checking if the trust database up to date");
+	*entries = 0;
 	long problems = 0;
+	struct stat sb;
+	char buff[BUFFER_SIZE];
+	fd_fgets_state_t *st = fd_fgets_init();
 
-	if (start_long_term_read_ops())
-		return -1;
+	if (st == NULL) {
+		msg(LOG_ERR, "Failed to initialize buffered memfd reader");
+		return 1;
+	}
 
-	long backend_total_entries = 0;
-	long backend_added_entries = 0;
+	// On any failure, fall back to descriptor based reads
+	lseek(memfd, 0, SEEK_SET); /* rewind in case */
+	if (fstat(memfd, &sb) == 0) {
+		void *base = mmap(NULL, sb.st_size, PROT_READ,
+				  MAP_PRIVATE, memfd, 0);
+		if (base != MAP_FAILED)
+			fd_setvbuf_r(st,base,sb.st_size,MEM_MMAP_FILE);
+	}
 
-	for (backend_entry *be = backend_get_first() ; be != NULL && !stop ;
-							be = be->next ) {
-		msg(LOG_INFO, "Importing trust data from %s backend",
-							be->backend->name);
+	do {
+		int res = fd_fgets_r(st, buff, sizeof(buff), memfd);
+		if (res == -1) {
+			msg(LOG_ERR, "fd_fgets_r on memfd (%s)",
+			    strerror(errno));
+			break;
+		} else if (res > 0) {
+			(*entries)++;
+			char *end = fapolicyd_strnchr(buff, '\n', BUFFER_SIZE);
+			if (end == NULL) {
+				msg(LOG_ERR, "Too long line?");
+				continue;
+			}
+			int size = end - buff;
+			*end = '\0';
 
-		backend_total_entries += be->backend->list.count;
-		list_item_t *item = list_get_first(&be->backend->list);
-		for (; item != NULL && !stop; item = item->next) {
+			// its better to parse it from the end because
+			// there can be space in file name
+			int delims = 0;
+			char *delim = NULL;
+			for (int i = size-1 ; i >= 0 ; i--) {
+				if (isspace(buff[i])) {
+					delim = &buff[i];
+					delims++;
+				}
+				if (delims >= MAX_DELIMS) {
+					buff[i] = '\0';
+					break;
+				}
+			}
 
+			if (delim == NULL) {
+				msg(LOG_ERR, "Malformed backend record: %s",
+				    buff);
+				continue;
+			}
+
+			// We have everything, now do the check
+			char *index = buff;
+			char *data = delim + 1;
 			int matched = 0;
-			int found = check_data_presence(item->index,
-							item->data,
-							&matched);
-
+			int found = check_data_presence(index, data, &matched);
 			if (!found) {
 				problems++;
 				// missing in db
 				// recently added file
 				if (matched == 0) {
-					msg(LOG_DEBUG, "%s is not in the trust database",
-					    (char*)item->index);
+					msg(LOG_DEBUG,
+					    "%s is not in the trust database",
+					    index);
 					backend_added_entries++;
 				}
 
 				// updated file
 				// data miscompare
 				if (matched > 0) {
-					msg(LOG_DEBUG, "Trust data miscompare for %s",
-					    (char*)item->index);
+					msg(LOG_DEBUG,
+					    "Trust data miscompare for %s",
+					    index);
 				}
 			}
 		}
-	}
+	} while (!fd_fgets_eof_r(st) && !stop);
 
-	if (stop) {
-		end_long_term_read_ops();
-		return 1;
+	fd_fgets_destroy(st); // calls munmap, memfd is closed by backend_close
+
+	return problems;
+}
+
+/*
+ * check_database_copy - Validate LMDB contents against backend snapshots.
+ *
+ * Iterates each backend and invokes check_from_memfd to compare the cached
+ * backend view with the local LMDB store. Summaries of the totals and
+ * detected discrepancies are logged for diagnostics.
+ *
+ * Returns 0 when the databases agree, 1 when differences or an early stop are
+ * encountered, and -1 when an unrecoverable error occurs.
+ */
+static int check_database_copy(const conf_t *config)
+{
+	msg(LOG_INFO, "Checking if the trust database up to date");
+	if (start_long_term_read_ops())
+		return -1;
+
+	long problems = 0;
+	long backend_total_entries = 0;
+	backend_added_entries = 0;
+
+	for (backend_entry *be = backend_get_first(); be != NULL && !stop;
+						      be = be->next) {
+		msg(LOG_INFO, "Importing trust data from %s backend",
+		    be->backend->name);
+
+		if (be->backend->memfd != -1) {
+			problems += check_from_memfd(be->backend->memfd,
+						     &be->backend->entries);
+			backend_total_entries += be->backend->entries;
+		} else {
+			msg(LOG_ERR,
+			    "%s backend does not provide a memfd snapshot",
+			    be->backend->name);
+			problems++;
+		}
 	}
 
 	end_long_term_read_ops();
+	if (stop)
+		return 1;
 
 	long db_total_entries = get_number_of_entries();
-	// something wrong
+	// Is something wrong?
 	if (db_total_entries == -1)
 		return -1;
 
-	msg(	LOG_INFO,
-		"Entries in trust DB: %ld",
-		db_total_entries);
+	msg(LOG_INFO, "Entries in trust DB: %ld", db_total_entries);
 
 	// Check if database is getting full and warn
-	check_db_size();
+	check_db_size(config);
 
-	msg(	LOG_INFO,
-		"Loaded trust info from all backends(without duplicates): %ld",
-		backend_total_entries);
+	msg(LOG_INFO,
+	    "Loaded trust info from all backends (without duplicates): %ld",
+	    backend_total_entries);
 
 	// do not print 0
 	if (backend_added_entries > 0)
@@ -770,9 +1303,9 @@ static int check_database_copy(void)
 		    backend_added_entries);
 
 	// db contains records that are not present in backends anymore
-	long removed = labs(db_total_entries
-			    - (backend_total_entries - backend_added_entries)
-			    );
+	long removed = labs(db_total_entries -
+			    (backend_total_entries - backend_added_entries));
+
 	// do not print 0
 	if (removed > 0)
 		msg(LOG_INFO, "Removed trust database entries: %ld", removed);
@@ -876,6 +1409,7 @@ static int migrate_database(void)
 int init_database(conf_t *config)
 {
 	int rc;
+	char err_buff[BUFFER_SIZE];
 
 	msg(LOG_INFO, "Initializing the trust database");
 
@@ -885,6 +1419,11 @@ int init_database(conf_t *config)
 
 	if (migrate_database())
 		return 1;
+
+	/* One‑shot utilisation‑driven sizing */
+	if (config->do_audit_db_sizing && autosize_database(config))
+		msg(LOG_INFO, "autosize: map size recomputed to %u MiB",
+		    config->db_max_size);
 
 	if ((rc = init_db(config))) {
 		msg(LOG_ERR, "Cannot open the trust database, init_db() (%d)",
@@ -906,7 +1445,7 @@ int init_database(conf_t *config)
 
 	rc = database_empty();
 	if (rc > 0) {
-		if ((rc = create_database(/*with_sync*/1))) {
+		if ((rc = create_database(/*with_sync*/1, config))) {
 			msg(LOG_ERR,
 			"Failed to create trust database, create_database() (%d)",
 			   rc);
@@ -915,7 +1454,7 @@ int init_database(conf_t *config)
 		}
 	} else {
 		// check if our internal database is synced
-		rc = check_database_copy();
+		rc = check_database_copy(config);
 		if (rc > 0) {
 			rc = update_database(config);
 			if (rc)
@@ -924,10 +1463,18 @@ int init_database(conf_t *config)
 		}
 	}
 
-	// Conserve memory by dumping the linked lists
+	// Conserve memory by dumping unneeded resources
 	backend_close();
 
-	pthread_create(&update_thread, NULL, update_thread_main, config);
+	if (rc == 0) {
+		rc = pthread_create(&update_thread, NULL, update_thread_main,
+				    config);
+		if (rc == 0)
+			update_thread_created = 1;
+		else
+			msg(LOG_ERR, "Failed to create update thread (%s)",
+			    strerror_r(rc, err_buff, sizeof(err_buff)));
+	}
 
 	return rc;
 }
@@ -948,7 +1495,9 @@ static int read_trust_db(const char *path, int *error, struct file_info *info,
 	int do_integrity = 0, mode = READ_TEST_KEY;
 	char *res;
 	int retry = 0;
-	char sha_xattr[65];
+	char sha_xattr[FILE_DIGEST_STRING_MAX];
+	char calc_digest[FILE_DIGEST_STRING_MAX];
+	struct lmdb_record record;
 
 	if (integrity != IN_NONE && info) {
 		do_integrity = 1;
@@ -977,15 +1526,11 @@ retry_res:
 		free(res);
 		return 1;
 	} else {
-		unsigned int tsource;
-		off_t size;
-		char sha[65];
-
 		// record not found
 		if (res == NULL)
 			return 0;
 
-		if (sscanf(res, DATA_FORMAT, &tsource, &size, sha) != 3) {
+		if (parse_lmdb_record(res, &record)) {
 			free(res);
 			*error = 1;
 			return 1;
@@ -1001,7 +1546,7 @@ retry_res:
 		if (integrity == IN_SIZE) {
 
 			// match!
-			if (size == info->size) {
+			if (record.size == info->size) {
 				return 1;
 			} else {
 				goto retry_res;
@@ -1009,18 +1554,52 @@ retry_res:
 
 		} else if (integrity == IN_IMA) {
 			int rc = 1;
+			char *hash = NULL;
+			file_hash_alg_t ima_alg = FILE_HASH_ALG_NONE;
 
 			// read xattr only the first time
 			if (retry == 1)
-				rc = get_ima_hash(fd, sha_xattr);
+				rc = get_ima_hash(fd, &ima_alg, sha_xattr);
 
 			if (rc) {
-				if ((size == info->size) &&
-					(strcmp(sha, sha_xattr) == 0)) {
+				if ((record.size == info->size) &&
+				(strcmp(record.digest,
+				sha_xattr) == 0)) {
+					file_info_cache_digest(info, ima_alg);
+					strncpy(info->digest, sha_xattr,
+						FILE_DIGEST_STRING_MAX-1);
+					info->digest[FILE_DIGEST_STRING_MAX-1]=0;
 					return 1;
+				} else if (retry == 1 &&
+						ima_alg != FILE_HASH_ALG_NONE) {
+				/*
+				 * Rehash using the IMA algorithm to separate
+				 * metadata drift from content changes. This maps
+				 * the enum to the hashing helper and caches the
+				 * result for the FILE_HASH attribute to avoid
+				 * repeating the costly recomputation.
+				 */
+				hash = get_hash_from_fd2(fd, info->size, ima_alg);
+				if (hash) {
+					strncpy(calc_digest, hash,
+					FILE_DIGEST_STRING_MAX-1);
+					calc_digest[FILE_DIGEST_STRING_MAX-1]=0;
+					free(hash);
+					file_info_cache_digest(info, ima_alg);
+					strncpy(info->digest, calc_digest,
+						FILE_DIGEST_STRING_MAX-1);
+					info->digest[FILE_DIGEST_STRING_MAX-1]=0;
+					if ((record.size == info->size) &&
+					(strcmp(record.digest, calc_digest)==0))
+						return 1;
 				} else {
-					goto retry_res;
+					*error = 1;
+					return 0;
 				}
+				}
+
+				log_ima_mismatch(path, record.alg, ima_alg);
+				goto retry_res;
 
 			} else {
 				*error = 1;
@@ -1028,27 +1607,43 @@ retry_res:
 			}
 
 		} else if (integrity == IN_SHA256) {
+			/*
+			 * The name is historical; recomputation follows the
+			 * stored digest algorithm (for example SHA512) while
+			 * legacy fragments still default to SHA256 via
+			 * parse_lmdb_record().
+			 */
+			size_t digest_len = file_hash_length(record.alg) * 2;
+
 			char *hash = NULL;
 
 			// Calculate a hash only one time
 			if (retry == 1) {
-				hash = get_hash_from_fd2(fd, info->size, 1);
+				hash = get_hash_from_fd2(fd, info->size,
+							 record.alg);
 				if (hash) {
-					strncpy(sha_xattr, hash, 64);
-					sha_xattr[64] = 0;
+					strncpy(calc_digest, hash,
+						FILE_DIGEST_STRING_MAX-1);
+					calc_digest[FILE_DIGEST_STRING_MAX-1]=0;
+					if (digest_len < FILE_DIGEST_STRING_MAX)
+						calc_digest[digest_len] = 0;
 					free(hash);
+					file_info_cache_digest(info,
+							       record.alg);
+					strncpy(info->digest, calc_digest,
+						FILE_DIGEST_STRING_MAX-1);
+				     info->digest[FILE_DIGEST_STRING_MAX-1] = 0;
 				} else {
 					*error = 1;
 					return 0;
 				}
 			}
 
-			if ((size == info->size) &&
-				(strcmp(sha, sha_xattr) == 0))
+			if ((record.size == info->size) &&
+				    (strcmp(record.digest, calc_digest) == 0))
 				return 1;
-			else {
+			else
 				goto retry_res;
-			}
 		}
 	}
 
@@ -1062,9 +1657,8 @@ int check_trust_database(const char *path, struct file_info *info, int fd)
 	int retval = 0, error;
 	int res;
 
-	// this function is going to be used from decision_thread
-	// that means we need to be sure database won't change under
-	// our hands
+	// this function is going to be used from decision_thread that means
+	// we need to be sure database won't change under our hands.
 	lock_update_thread();
 
 	if (start_long_term_read_ops()) {
@@ -1110,7 +1704,10 @@ int check_trust_database(const char *path, struct file_info *info, int fd)
 
 void close_database(void)
 {
-	pthread_join(update_thread, NULL);
+	if (update_thread_created) {
+		pthread_join(update_thread, NULL);
+		update_thread_created = 0;
+	}
 
 	// we can close db when we are really sure update_thread does not exist
 	close_db(1);
@@ -1145,6 +1742,19 @@ void unlock_update_thread(void) {
 }
 
 /*
+ * set_integrity_mode - update the runtime integrity policy setting.
+ * @mode: integrity mode that should be used for future checks.
+ * Returns nothing.
+ */
+void set_integrity_mode(integrity_t mode)
+{
+	lock_update_thread();
+	integrity = mode;
+	unlock_update_thread();
+	msg(LOG_INFO, "fapolicyd integrity is %u", integrity);
+}
+
+/*
  * Lock wrapper for rule mutex
  */
 void lock_rule(void) {
@@ -1174,12 +1784,6 @@ static int update_database(conf_t *config)
 	/*
 	 * backend loading/reloading should be done in upper level
 	 */
-	/*
-	   if ((rc = backend_load(config))) {
-	   msg(LOG_ERR, "Cannot open the backend database (%d)", rc);
-	   return rc;
-	   }*/
-
 	if (stop)
 		return 1;
 
@@ -1197,13 +1801,14 @@ static int update_database(conf_t *config)
 	}
 
 	if (!stop)
-		rc = create_database(/*with_sync*/0);
+		rc = create_database(/*with_sync*/0, config);
 	else
 		rc = 1;
 
 	// signal that cache need to be flushed
 	if (!stop)
-		needs_flush = true;
+		atomic_store_explicit(&needs_flush, true,
+				      memory_order_release);
 
 	unlock_update_thread();
 	mdb_env_sync(env, 1);
@@ -1217,6 +1822,15 @@ static int update_database(conf_t *config)
 	return 0;
 }
 
+/*
+ * handle_record - Process a single update command received from the FIFO.
+ * @buffer: Raw line of text read from the update pipe. For file updates the
+ *          buffer contains a path, file size, and SHA256 hash separated by
+ *          whitespace.
+ *
+ * Returns 0 after successfully storing the record, 1 when processing should
+ * stop due to malformed data or a shutdown request.
+ */
 static int handle_record(const char * buffer)
 {
 	char path[2048+1];
@@ -1252,17 +1866,63 @@ static int handle_record(const char * buffer)
 
 void set_reload_trust_database(void)
 {
-	reload_db = 1;
+	atomic_store_explicit(&reload_db, true, memory_order_release);
 }
 
 static void do_reload_db(conf_t* config)
 {
-	msg(LOG_INFO,"It looks like there was an update of the system... Syncing DB.");
+	msg(LOG_INFO,
+	    "It looks like there was an update of the system... Syncing DB.");
 
 	int rc;
+	unsigned int old_db_max_size = config->db_max_size;
+
 	backend_close();
-	backend_init(config);
-	backend_load(config);
+
+	/* One‑shot utilisation‑driven sizing */
+	if (config->do_audit_db_sizing && autosize_database(config)) {
+		msg(LOG_INFO, "autosize: map size recomputed to %u MiB",
+			config->db_max_size);
+
+		if (config->db_max_size < old_db_max_size) {
+			mdb_env_close(env);
+			env = NULL;
+
+			if ((rc = init_db(config))) {
+				msg(LOG_ERR,
+			     "Cannot open the trust database, init_db() (%d)",
+					rc);
+				if (stop)
+					goto out;
+
+				close(ffd[0].fd);
+				backend_close();
+				unlink_fifo();
+				exit(rc);
+			}
+		} else if (config->db_max_size > old_db_max_size) {
+			rc = mdb_env_set_mapsize(env,
+				(size_t)config->db_max_size * MEGABYTE);
+			if (rc) {
+				msg(LOG_ERR,
+					"env_set_mapsize error: %s",
+					mdb_strerror(rc));
+				goto out;
+			}
+		}
+	}
+
+	if ((rc = backend_init(config))) {
+		msg(LOG_ERR, "Failed to load trust data from backend (%d)", rc);
+		close_db(0);
+		goto out;
+	}
+
+	if ((rc = backend_load(config))) {
+		msg(LOG_ERR, "Failed to load data from backend (%d)", rc);
+		close_db(0);
+		goto out;
+	}
 
 	if ((rc = update_database(config))) {
 		msg(LOG_ERR,
@@ -1315,7 +1975,14 @@ static void *update_thread_main(void *arg)
 	ffd[0].events = POLLIN;
 
 	while (!stop) {
-
+		/*
+		 * The FIFO connected at ffd[0] carries update commands from
+		 * fapolicy-cli and backend helper processes. Commands may be
+		 * the single-character control values defined in paths.h
+		 * (for example RELOAD_TRUSTDB_COMMAND) or full path entries
+		 * emitted by the backend notifier when a package manager
+		 * changes a file.
+		 */
 		rc = poll(ffd, 1, 1000);
 
 		if (stop)
@@ -1323,15 +1990,19 @@ static void *update_thread_main(void *arg)
 
 		if (reload_rules) {
 			reload_rules = false;
-			load_rule_file();
-
-			lock_rule();
-			do_reload_rules(config);
-			unlock_rule();
+			if (load_rule_file()) {
+			    msg(LOG_ERR,
+			      "Rule reload aborted: unable to open rules file (%s)",
+			      strerror(errno));
+			} else {
+				lock_rule();
+				do_reload_rules(config);
+				unlock_rule();
+			}
 		}
 		// got SIGHUP
-		if (reload_db) {
-			reload_db = 0;
+		if (atomic_exchange_explicit(&reload_db, false,
+					     memory_order_acq_rel)) {
 			do_reload_db(config);
 		}
 
@@ -1357,8 +2028,12 @@ static void *update_thread_main(void *arg)
 			continue;
 		} else {
 			if (ffd[0].revents & POLLIN) {
-
 				fd_fgets_state_t *st = fd_fgets_init();
+				if (st == NULL) {
+					msg(LOG_ERR,
+				  "Failed to initialize buffered FIFO reader");
+					break;
+				}
 				do {
 					if (stop)
 						break;
@@ -1381,6 +2056,12 @@ static void *update_thread_main(void *arg)
 						*end = '\0';
 
 						for (int i = 0 ; i < count ; i++) {
+							/*
+							 * Identify the requested action by scanning
+							 * the buffer. Control characters map directly
+							 * to db_ops_t values while a leading slash
+							 * indicates a file path update.
+							 */
 							if (stop)
 								break;
 							// assume file name
@@ -1419,22 +2100,47 @@ static void *update_thread_main(void *arg)
 
 						// got "1" -> reload db
 						if (do_operation == RELOAD_DB) {
+							/*
+							 * A RELOAD_TRUSTDB_COMMAND triggers a
+							 * complete rebuild from all configured
+							 * backends.
+							 */
 							do_operation = DB_NO_OP;
 							do_reload_db(config);
 						} else if (do_operation == RELOAD_RULES) {
+							/*
+							 * The rules command instructs the
+							 * daemon to re-parse policy files.
+							 */
 							do_operation = DB_NO_OP;
 
-							load_rule_file();
-
-							lock_rule();
-							do_reload_rules(config);
-							unlock_rule();
+							if (load_rule_file()) {
+								msg(LOG_ERR,
+			     "Rule reload aborted: unable to open rules file (%s)",
+								strerror(errno));
+							} else {
+								lock_rule();
+								do_reload_rules(
+									config);
+								unlock_rule();
+							}
 
 							// got "2" -> flush cache
 						} else if (do_operation == FLUSH_CACHE) {
+							/*
+							 * Cache flushes originate from helper
+							 * tools needing clients to drop cached
+							 * trust decisions.
+							 */
 							do_operation = DB_NO_OP;
-							needs_flush = true;
+							atomic_store_explicit(&needs_flush, true,
+									      memory_order_release);
 						} else if (do_operation == ONE_FILE) {
+							/*
+							 * Backend helpers send path/size/hash
+							 * tuples for individual files that
+							 * changed on disk.
+							 */
 							do_operation = DB_NO_OP;
 							if (handle_record(buff))
 								continue;

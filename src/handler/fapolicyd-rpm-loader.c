@@ -45,17 +45,16 @@
 #include "backend-manager.h"
 #include "daemon-config.h"
 #include "message.h"
-#include "llist.h"
 #include "fd-fgets.h"
 #include "paths.h"
 
 atomic_bool stop = 0;  // Library needs this
 unsigned int debug_mode = 0;			// Library needs this
-unsigned int permissive = 0;			// Library needs this
+conf_t config;				// Library needs this
 
 
 int do_rpm_init_backend(void);
-int do_rpm_load_list(conf_t * conf);
+int do_rpm_load_list(const conf_t * conf, int memfd);
 int do_rpm_destroy_backend(void);
 
 extern backend rpm_backend;
@@ -68,9 +67,11 @@ int main(int argc, char * const argv[])
 
 	set_message_mode(MSG_STDERR, DBG_YES);
 
-	conf_t config;
-
-	load_daemon_config(&config);
+	if (load_daemon_config(&config)) {
+		free_daemon_config(&config);
+		msg(LOG_ERR, "Exiting due to bad configuration");
+		return 1;
+	}
 
 	int memfd = memfd_create("rpm_snapshot", MFD_CLOEXEC|MFD_ALLOW_SEALING);
 	if (memfd < 0) {
@@ -78,15 +79,17 @@ int main(int argc, char * const argv[])
 		exit(1);
 	}
 
-	do_rpm_init_backend();
-	do_rpm_load_list(&config);
-
-	msg(LOG_INFO, "Loaded files %ld", rpm_backend.list.count);
-
-	list_item_t *item = list_get_first(&rpm_backend.list);
-	for (; item != NULL; item = item->next) {
-		dprintf(memfd, "%s %s\n", (const char*)item->index, (const char*)item->data);
+	if (do_rpm_init_backend()) {
+		msg(LOG_ERR, "Failed to initialize rpm loader backend");
+		exit(1);
 	}
+
+	if (do_rpm_load_list(&config, memfd)) {
+		msg(LOG_ERR, "Failed to populate rpm backend snapshot");
+		exit(1);
+	}
+
+	msg(LOG_INFO, "Loaded files %ld", rpm_backend.entries);
 
 	fcntl(memfd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE);
 	lseek(memfd, 0, SEEK_SET);            /* rewind – not strictly needed */

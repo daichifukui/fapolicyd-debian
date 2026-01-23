@@ -5,10 +5,12 @@ AM_CPPFLAGS = \
 	-I${top_srcdir} \
 	-I${top_srcdir}/src/library
 
+check-recursive: libfapolicyd.la
+
 sbin_PROGRAMS = fapolicyd fapolicyd-cli
 lib_LTLIBRARIES= libfapolicyd.la
 
-fapolicyd_CFLAGS = -fPIE -DPIE -pthread -g -W -Wall -Wshadow -Wundef -Wno-unused-result -Wno-unused-parameter -D_GNU_SOURCE
+fapolicyd_CFLAGS = -std=gnu11 -fPIE -DPIE -pthread -g -W -Wall -Wshadow -Wundef -Wno-unused-result -Wno-unused-parameter -D_GNU_SOURCE
 fapolicyd_LDFLAGS = -pie -Wl,-z,relro -Wl,-z,now  -static
 fapolicyd_LDADD = libfapolicyd.la
 
@@ -69,13 +71,13 @@ libfapolicyd_la_SOURCES = \
 	library/string-util.c \
 	library/string-util.h \
 	library/trust-file.c \
-	library/trust-file.h
+	library/trust-file.h \
+	library/filter.c \
+	library/filter.h
 
 if WITH_RPM
 libfapolicyd_la_SOURCES += \
-	library/rpm-backend.c \
-	library/filter.c \
-	library/filter.h
+	library/rpm-backend.c
 
 bin_PROGRAMS = fapolicyd-rpm-loader
 
@@ -89,9 +91,9 @@ endif
 
 if WITH_DEB
 libfapolicyd_la_SOURCES += library/deb-backend.c
+libfapolicyd_la_LIBADD = -ldpkg -lmd
 fapolicyd_CFLAGS += -DLIBDPKG_VOLATILE_API
-fapolicyd_LDADD += -ldpkg -lmd
-fapolicyd_cli_LDADD += -ldpkg -lmd
+LIBS += -ldpkg -lmd
 endif
 
 if NEED_MD5

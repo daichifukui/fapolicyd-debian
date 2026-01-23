@@ -7,13 +7,14 @@
 #include <unistd.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <sys/types.h>
+
 #include <uthash.h>
 
 #include "conf.h"
 #include "fapolicyd-backend.h"
 #include "file.h"
-#include "llist.h"
 #include "message.h"
 #include "md5-backend.h"
 
@@ -28,8 +29,8 @@ backend deb_backend = {
     deb_init_backend,
     deb_load_list,
     deb_destroy_backend,
-    /* list initialization */
-    {0, 0, NULL},
+    -1,
+    -1,
 };
 
 // ================================================================
@@ -118,11 +119,10 @@ void parse_filehash2(struct pkginfo *pkg, struct pkgbin *pkgbin)
 // End of functions copied from dpkg.
 // =======================================================================
 
-static int deb_load_list(const conf_t *conf)
+static int do_deb_load_list(const conf_t *conf)
 {
   const char *control_file = "md5sums";
 
-  list_empty(&deb_backend.list);
   struct _hash_record *hashtable = NULL;
   struct _hash_record **hashtable_ptr = &hashtable;
 
@@ -131,6 +131,8 @@ static int deb_load_list(const conf_t *conf)
 
   msg(LOG_INFO, "Computing hashes for %d packages.", array.n_pkgs);
   fsys_hash_reset();
+
+  int rc = 0;
 
   for (int i = 0; i < array.n_pkgs; i++) {
     struct pkginfo *package = array.pkgs[i];
@@ -165,13 +167,17 @@ static int deb_load_list(const conf_t *conf)
                              ? namenode->divert->useinstead->name
                              : namenode->name;
       if (hash != NULL) {
-        add_file_to_backend_by_md5(path, hash, hashtable_ptr, SRC_DEB,
-				   &deb_backend);
+        if (add_file_to_backend_by_md5(path, hash, hashtable_ptr, SRC_DEB,
+				   &deb_backend) != 0) {
+	  rc = 1;
+	  goto out;
+	}
       }
       file = file->next;
     }
   }
 
+out:
   struct _hash_record *item, *tmp;
   HASH_ITER(hh, hashtable, item, tmp) {
     HASH_DEL(hashtable, item);
@@ -180,13 +186,45 @@ static int deb_load_list(const conf_t *conf)
   }
 
   pkg_array_destroy(&array);
-  return 0;
+  return rc;
+}
+
+static int deb_load_list(const conf_t *conf)
+{
+        msg(LOG_DEBUG, "Loading debian backend");
+
+	int memfd = memfd_create("deb_snapshot",
+                                 MFD_CLOEXEC | MFD_ALLOW_SEALING);
+	deb_backend.memfd = memfd;
+	deb_backend.entries = -1;
+	if (memfd < 0) {
+		msg(LOG_ERR, "memfd_create failed for debian backend (%s)",
+		    strerror(errno));
+		return 1;
+	}
+
+	if (do_deb_load_list(conf) != 0) {
+		close(memfd);
+		deb_backend.memfd = -1;
+		deb_backend.entries = -1;
+		msg(LOG_WARNING,
+		    "Failed making debian backend snapshot due to load error");
+		return 1;
+	}
+
+	/* Seal the snapshot so readers see a stable view. */
+	if (fcntl(memfd, F_ADD_SEALS, F_SEAL_SHRINK |
+		  F_SEAL_GROW | F_SEAL_WRITE) == -1)
+		// Not a fatal error
+		msg(LOG_WARNING, "Failed to seal debian backend memfd (%s)",
+		    strerror(errno));
+
+	return 0;
 }
 
 static int deb_init_backend(void)
 {
   dpkg_program_init(kDebBackend);
-  list_init(&deb_backend.list);
 
   msg(LOG_INFO, "Loading debdb backend");
 
@@ -203,7 +241,6 @@ static int deb_init_backend(void)
 static int deb_destroy_backend(void)
 {
   dpkg_program_done();
-  list_empty(&deb_backend.list);
   modstatdb_shutdown();
   return 0;
 }
