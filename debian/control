@@ -14,7 +14,6 @@ Build-Depends: debhelper-compat (= 13),
 	       liblmdb-dev,
 	       libdpkg-dev
 Standards-Version: 4.7.2
-Rules-Requires-Root: no
 Vcs-Browser: https://salsa.debian.org/debian/fapolicyd
 Vcs-Git: https://salsa.debian.org/debian/fapolicyd.git
 Homepage: https://github.com/linux-application-whitelisting/fapolicyd
