@@ -1,4 +1,4 @@
-From 0b7039fa0f74f8f9b97ffa8d011c809bec704203 Mon Sep 17 00:00:00 2001
+From 32dd42b5cbd40b6ac419c8f42daae620d165d8d2 Mon Sep 17 00:00:00 2001
 From: Nobuhiro Iwamatsu <iwamatsu@nigauri.org>
 Date: Mon, 2 Oct 2023 09:08:40 +0900
 Subject: [PATCH] fapolicyd.conf: Drop rpmdb from trust variable
@@ -14,13 +14,13 @@ Author: Nobuhiro Iwamatsu <iwamatsu@debian.org>
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/init/fapolicyd.conf b/init/fapolicyd.conf
-index 9cf7c74..513df7f 100644
+index 64761e6..987f80e 100644
 --- a/init/fapolicyd.conf
 +++ b/init/fapolicyd.conf
-@@ -14,7 +14,7 @@ db_max_size = 100
- subj_cache_size = 4099
+@@ -15,7 +15,7 @@ subj_cache_size = 4099
  obj_cache_size = 8191
  watch_fs = ext2,ext3,ext4,tmpfs,xfs,vfat,iso9660,btrfs
+ #ignore_mounts = /path/to/mount1,/path/to/mount2
 -trust = rpmdb,file
 +trust = debdb
  integrity = none
