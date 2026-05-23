@@ -35,8 +35,6 @@
 #include <sys/resource.h>
 #include <ctype.h>
 #include <cap-ng.h>
-#include <sys/prctl.h>
-#include <linux/unistd.h>  /* syscall numbers */
 #include <sys/stat.h>	   /* umask */
 #include <seccomp.h>
 #include <stdbool.h>
@@ -50,7 +48,9 @@
 #ifdef HAVE_MALLINFO2
 #include <malloc.h>
 #endif
+#include "fanotify-fs-error.h"
 #include "notify.h"
+#include "attr-lookup-metrics.h"
 #include "policy.h"
 #include "event.h"
 #include "escape.h"
@@ -59,6 +59,7 @@
 #include "database.h"
 #include "message.h"
 #include "daemon-config.h"
+#include "decision-timing.h"
 #include "conf.h"
 #include "queue.h"
 #include "gcc-attributes.h"
@@ -66,6 +67,7 @@
 #include "paths.h"
 #include "string-util.h"
 #include "filter.h"
+#include "state-report.h"
 
 // Global program variables
 unsigned int debug_mode = 0;
@@ -73,6 +75,11 @@ const char* mounts = MOUNTS_FILE;
 
 // Signal handler notifications
 atomic_bool stop = false, hup = false, run_stats = false;
+atomic_uint signal_report_requests;
+atomic_uint signal_report_intent;
+atomic_uint signal_report_reset_requests;
+atomic_int signal_report_reset_request_pid = -1;
+atomic_int signal_report_reset_request_uid = -1;
 
 // Global configuration state
 conf_t config;
@@ -90,6 +97,7 @@ static struct fs_avl ignored_mounts;
 
 // List of mounts being watched
 static mlist *m = NULL;
+static pthread_mutex_t mlist_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // Reconfiguration
 static atomic_bool reconfig_running = false;
@@ -215,6 +223,10 @@ static int new_filesystem(struct fs_avl *list, const char *fs)
 	fs_data_t *tmp = malloc(sizeof(fs_data_t));
 	if (tmp) {
 		tmp->fs_name = fs ? strdup(fs) : strdup("");
+		if (tmp->fs_name == NULL) {
+			free(tmp);
+			return 0;
+		}
 		if (add_filesystem(list, tmp) == 0) {
 			free((void *)tmp->fs_name);
 			free(tmp);
@@ -354,12 +366,6 @@ static void hup_handler(int sig __attribute__((unused)))
 	hup = true;
 }
 
-static void usr1_handler(int sig __attribute__((unused)))
-{
-	run_stats = true;
-	nudge_queue();
-}
-
 /*
  * reload_configuration - refresh runtime configuration settings.
  * @void: no arguments are required.
@@ -368,6 +374,8 @@ static void usr1_handler(int sig __attribute__((unused)))
 static int reload_configuration(void)
 {
 	conf_t new_config;
+	reset_strategy_t reset_strategy;
+	timing_collection_t timing_collection;
 
 	if (load_daemon_config(&new_config)) {
 		free_daemon_config(&new_config);
@@ -375,7 +383,8 @@ static int reload_configuration(void)
 		return 1;
 	}
 
-	config.permissive = new_config.permissive;
+	__atomic_store_n(&config.permissive, new_config.permissive,
+			 __ATOMIC_RELAXED);
 
 	if (setpriority(PRIO_PROCESS, 0, -(int)new_config.nice_val) == -1)
 		msg(LOG_WARNING, "Couldn't adjust priority (%s)",
@@ -384,6 +393,24 @@ static int reload_configuration(void)
 
 	config.do_stat_report = new_config.do_stat_report;
 	config.detailed_report = new_config.detailed_report;
+	reset_strategy = __atomic_load_n(&config.reset_strategy,
+					 __ATOMIC_RELAXED);
+	if (new_config.reset_strategy != reset_strategy) {
+		__atomic_store_n(&config.reset_strategy,
+				 new_config.reset_strategy, __ATOMIC_RELAXED);
+		state_report_log_reset_strategy(new_config.reset_strategy);
+	}
+	timing_collection = __atomic_load_n(&config.timing_collection,
+					    __ATOMIC_RELAXED);
+	if (new_config.timing_collection != timing_collection) {
+		__atomic_store_n(&config.timing_collection,
+				 new_config.timing_collection,
+				 __ATOMIC_RELAXED);
+		decision_timing_apply_config(new_config.timing_collection);
+		// Let the decision thread restore timing-owned queue metrics.
+		if (new_config.timing_collection == TIMING_COLLECTION_OFF)
+			nudge_queue();
+	}
 
 	if (new_config.integrity != config.integrity) {
 		set_integrity_mode(new_config.integrity);
@@ -410,16 +437,19 @@ static int reload_configuration(void)
 
 	config.rpm_sha256_only = new_config.rpm_sha256_only;
 
-	if (new_config.trust && (!config.trust ||
-				strcmp(new_config.trust, config.trust) != 0)) {
-		char *new_trust = strdup(new_config.trust);
-		if (new_trust) {
-			char *old_trust = (char *)config.trust;
-			config.trust = new_trust;
-			free(old_trust);
-		} else
-			msg(LOG_ERR,
-			    "Failed replacing trust backend list");
+	if (new_config.trust) {
+		lock_update_thread();
+		if (!config.trust || strcmp(new_config.trust, config.trust) != 0) {
+			char *new_trust = strdup(new_config.trust);
+			if (new_trust) {
+				char *old_trust = (char *)config.trust;
+				config.trust = new_trust;
+				free(old_trust);
+			} else
+				msg(LOG_ERR,
+				    "Failed replacing trust backend list");
+		}
+		unlock_update_thread();
 	}
 
 	/*
@@ -453,6 +483,26 @@ static void reconfigure(void)
 	set_reload_rules();
 	set_reload_trust_database();
 }
+
+/*
+ * Reconfiguration reload overview
+ * ===============================
+ *
+ * SIGHUP does not replace all runtime state directly in this detached
+ * thread. Lightweight daemon configuration fields are refreshed here, then
+ * filter, rule, and trust reloads are requested through their normal owners.
+ *
+ * Rule reload is transactional. The update thread opens the rule file before
+ * taking the rule lock, builds a complete policy snapshot while the current
+ * policy remains active, validates rule parsing and syslog format parsing,
+ * and publishes the new snapshot only after full success. If any step fails,
+ * the previous policy snapshot stays active so decisions and syslog fields do
+ * not fall back to empty, partial, or stale candidate state.
+ *
+ * Trust database reload remains independent of policy reload. A failed trust
+ * reload is reported by the database layer and does not imply that policy
+ * rules were changed.
+ */
 
 /*
  * reconfigure_thread_main - run configuration reload outside event loop.
@@ -575,7 +625,8 @@ static int become_daemon(void)
 				close(1);
 				return -1;
 			}
-			close(fd);
+			if (fd > 2)
+				close(fd);
 			chdir("/");
 			if (setsid() < 0)
 				return -1;
@@ -608,11 +659,75 @@ static int check_mount_entry(const char *point, const char *type)
 		return 0;
 }
 
+/*
+ * parse_mount_entry - extract the mount point and filesystem type.
+ * @buf: line from the mounts file to parse in place.
+ * @point: where to store the mount point token.
+ * @type: where to store the filesystem type token.
+ *
+ * Returns 0 on success or 1 when the line does not contain the first
+ * 3 whitespace-delimited fields expected from /proc/mounts.
+ */
+static int parse_mount_entry(char *buf, char **point, char **type)
+{
+	char *s = buf;
+	size_t len;
+	int field = 0;
+
+	*point = NULL;
+	*type = NULL;
+
+	while (*s && field < 3) {
+		// Skip over any leading field separators before trying
+		// to read the next token.
+		s += strspn(s, " \t");
+		if (*s == '\0' || *s == '\n')
+			break;
+
+		// Scan for anything not a space, tab, or newline
+		len = strcspn(s, " \t\n");
+		if (len == 0)
+			break;
+
+		if (field == 1)
+			*point = s;
+		else if (field == 2)
+			*type = s;
+
+		// If we hit the end, we are done
+		if (s[len] == '\0' || s[len] == '\n') {
+			s[len] = '\0';
+			field++;
+			break;
+		}
+
+		// terminate the field and increment
+		s[len] = '\0';
+		s += len + 1;
+		field++;
+	}
+
+	return (*point && *type) ? 0 : 1;
+}
+
+/*
+ * handle_mounts - read mount entries and refresh the watched mount list.
+ * @fd: file descriptor for the mounts file.
+ *
+ * This function serializes access to the global mount list and the
+ * subsequent fanotify mark update by holding mlist_lock across the
+ * read/parse/update cycle. Callers may invoke it from the main loop or
+ * the detached mount thread, but they must pass a descriptor that can be
+ * rewound and read while the lock is held.
+ *
+ * Returns no value.
+ */
 static void handle_mounts(int fd)
 {
-	char buf[PATH_MAX * 2], device[1025], point[4097];
-	char type[32], mntops[128];
-	int fs_req, fs_passno;
+	char buf[PATH_MAX * 2];
+	char *point, *type;
+
+	pthread_mutex_lock(&mlist_lock);
 
 	if (m == NULL) {
 		m = malloc(sizeof(mlist));
@@ -622,18 +737,23 @@ static void handle_mounts(int fd)
 	// Rewind the descriptor
 	lseek(fd, 0, SEEK_SET);
 	fd_fgets_state_t *st = fd_fgets_init();
-	if (!st)
+	if (!st) {
+		pthread_mutex_unlock(&mlist_lock);
 		return;
+	}
 
 	mlist_mark_all_deleted(m);
 	do {
 		int rc = fd_fgets_r(st, buf, sizeof(buf), fd);
 		// Get a line
 		if (rc > 0) {
-			// Parse it
-			sscanf(buf, "%1024s %4096s %31s %127s %d %d\n",
-			    device, point, type, mntops, &fs_req, &fs_passno);
-			unescape_shell(device, strlen(device));
+			// We only need the mount point and filesystem type.
+			// Note, the returned pointers point into buf.
+			if (parse_mount_entry(buf, &point, &type)) {
+				msg(LOG_WARNING,
+				    "Skipping malformed mount (%s)", buf);
+				continue;
+			}
 			unescape_shell(point, strlen(point));
 			// Is this one that we care about?
 			if (check_mount_entry(point, type)) {
@@ -651,6 +771,7 @@ static void handle_mounts(int fd)
 	fd_fgets_destroy(st);
 	// update marks
 	fanotify_update(m);
+	pthread_mutex_unlock(&mlist_lock);
 }
 
 /*
@@ -725,6 +846,16 @@ static void maybe_start_mounts_thread(int fd)
 	pthread_attr_destroy(&attr);
 }
 
+/*
+ * wait_for_mounts_thread - wait for active mount processing to complete.
+ * Returns nothing.
+ */
+static void wait_for_mounts_thread(void)
+{
+	while (atomic_load(&mounts_running))
+		usleep(1000);
+}
+
 
 static void usage(void)
 {
@@ -736,6 +867,11 @@ static void usage(void)
 
 #ifdef HAVE_MALLINFO2
 static struct mallinfo2 last_mi;
+/*
+ * memory_use_report - write current glibc allocator utilization.
+ * @f: report stream.
+ * Returns nothing.
+ */
 static void memory_use_report(FILE *f)
 {
 	struct mallinfo2 mi = mallinfo2();
@@ -765,22 +901,77 @@ static void close_memory_report(void)
 
 void do_stat_report(FILE *f, int shutdown)
 {
-	const char *ptr = lookup_integrity(config.integrity);
+	do_stat_report_reset(f, shutdown, 0);
+}
 
-	fprintf(f, "Permissive: %s\n", config.permissive ? "true" : "false");
-	fprintf(f, "Integrity: %s\n", ptr ? ptr : "unknown");
+/*
+ * do_state_report - write health and configuration state.
+ * @f: report stream.
+ * @shutdown: non-zero when writing final shutdown report.
+ * Returns nothing.
+ */
+void do_state_report(FILE *f, int shutdown)
+{
+	const char *ptr = lookup_integrity(config.integrity);
+	reset_strategy_t strategy;
+	failure_action_metrics_t failures;
+	decision_metrics_t decisions;
+	const char *reset_ptr;
+	struct state_report_operating_mode mode;
+
+	if (f == NULL)
+		return;
+
+	strategy = __atomic_load_n(&config.reset_strategy, __ATOMIC_RELAXED);
+	reset_ptr = lookup_reset_strategy(strategy);
+	failure_action_snapshot(&failures, 0);
+	getDecisionMetrics(&decisions);
+
+	mode.permissive = __atomic_load_n(&config.permissive,
+					  __ATOMIC_RELAXED);
+	mode.integrity = ptr;
+	mode.reset_strategy = reset_ptr;
+	mode.ruleset_generation = decisions.ruleset_generation;
+	mode.config = &config;
+	state_report_operating_mode(f, &mode);
+
+	fprintf(f, "\nHeadline activity:\n");
+	fprintf(f, "Allowed accesses: %lu\n", getAllowed());
+	fprintf(f, "Denied accesses: %lu\n", getDenied());
+
+	fprintf(f, "\nResource configuration:\n");
 	fprintf(f, "CPU cores: %ld\n", sysconf(_SC_NPROCESSORS_ONLN));
 	fprintf(f, "q_size: %u\n", config.q_size);
-	q_report(f);
-	decision_report(f);
-	database_report(f);
+	fanotify_defer_config_report(f);
+	do_cache_config_report(f);
+	database_config_report(f);
+
+	fprintf(f, "\nResource utilization:\n");
+	database_utilization_report(f);
+	do_cache_utilization_report(f);
 #ifdef HAVE_MALLINFO2
 	memory_use_report(f);
 #endif
-	if (!shutdown)
-		do_cache_reports(f);
 
-	// Report mounts under fanotify watch
+	fprintf(f, "\nHealth indicators:\n");
+	fprintf(f, "Kernel queue overflow: %lu\n",
+		failure_action_metrics_count(&failures,
+			FAILURE_REASON_KERNEL_QUEUE_OVERFLOW));
+	fprintf(f, "Filesystem errors: %lu\n",
+		failure_action_metrics_count(&failures,
+			FAILURE_REASON_FANOTIFY_FS_ERROR));
+	fanotify_fs_error_report(f);
+	fprintf(f, "Reply errors: %lu\n",
+		failure_action_metrics_count(&failures,
+			FAILURE_REASON_RESPONSE_WRITE_FAILURE));
+	fanotify_defer_fallback_report(f);
+	do_cache_health_report(f);
+	fanotify_defer_age_report(f);
+	decision_failure_action_report(f, &failures);
+
+	fprintf(f, "\nWatched mounts:\n");
+	// Report mounts under fanotify watch.
+	pthread_mutex_lock(&mlist_lock);
 	if (m) {
 		const char *path = mlist_first(m);
 		while (path) {
@@ -788,7 +979,49 @@ void do_stat_report(FILE *f, int shutdown)
 			path = mlist_next(m);
 		}
 	}
+	pthread_mutex_unlock(&mlist_lock);
 
+	if (shutdown)
+		fputs("\n", f);
+}
+
+/*
+ * do_metrics_report_reset - write resettable runtime metrics.
+ * @f: report stream.
+ * @reset: non-zero resets counters after snapshotting them.
+ * Returns nothing.
+ */
+void do_metrics_report_reset(FILE *f, int reset)
+{
+	if (f == NULL)
+		return;
+
+	decision_report_metrics_reset(f, reset);
+	fanotify_metrics_report_reset(f, reset);
+	do_cache_metrics_report_reset(f, reset);
+	fputs("\n", f);
+	fputs("Rule hit counts:\n", f);
+	policy_rule_hits_report_reset(f, reset);
+	fputs("\n", f);
+	attr_lookup_metrics_report(f, reset);
+}
+
+/*
+ * do_stat_report_reset - write state report and optionally reset metrics.
+ * @f: output stream.
+ * @shutdown: non-zero when writing final shutdown report.
+ * @reset: non-zero resets interval counters after copying them.
+ *
+ * Reset only affects operational counters. Configuration and state identity
+ * values such as queue size, integrity mode, database size, and ruleset
+ * generation remain unchanged.
+ */
+void do_stat_report_reset(FILE *f, int shutdown, int reset)
+{
+	do_state_report(f, shutdown);
+	if (!shutdown)
+		fputs("\n", f);
+	do_metrics_report_reset(f, reset);
 	if (shutdown)
 		fputs("\n", f);
 }
@@ -855,9 +1088,10 @@ err_out: // At this point, we have a pid file, let's just assume it's alive
 
 int main(int argc, const char *argv[])
 {
-	struct pollfd pfd[2];
+	struct pollfd pfd[3];
 	struct sigaction sa;
 	struct rlimit limit;
+	nfds_t pfd_count = 2;
 
 	setlocale(LC_TIME, "");
 
@@ -889,23 +1123,8 @@ int main(int argc, const char *argv[])
 	// process remaining flags
 	for (int i=1; i < argc; i++) {
 		if (strcmp(argv[i], "--permissive") == 0) {
-			config.permissive = 1;
-		} else if (strcmp(argv[i], "--boost") == 0) {
-			i++;
-			msg(LOG_ERR, "boost value on the command line is"
-				" deprecated - ignoring");
-		} else if (strcmp(argv[i], "--queue") == 0) {
-			i++;
-			msg(LOG_ERR, "queue value on the command line is"
-				" deprecated - ignoring");
-		} else if (strcmp(argv[i], "--user") == 0) {
-			i++;
-			msg(LOG_ERR, "user value on the command line is"
-				" deprecated - ignoring");
-		} else if (strcmp(argv[i], "--group") == 0) {
-			i++;
-			msg(LOG_ERR, "group value on the command line is"
-				" deprecated - ignoring");
+			__atomic_store_n(&config.permissive, 1,
+					 __ATOMIC_RELAXED);
 		} else if (strcmp(argv[i], "--no-details") == 0) {
 			config.detailed_report = 0;
 		} else if (strncmp(argv[i], "--mounts", 8) == 0) {
@@ -965,8 +1184,10 @@ int main(int argc, const char *argv[])
 	sigaction(SIGXFSZ, &sa, NULL);
 	sigaction(SIGQUIT, &sa, NULL);
 
-	sa.sa_handler = usr1_handler;
+	sa.sa_flags = SA_SIGINFO;
+	sa.sa_sigaction = usr1_handler;
 	sigaction(SIGUSR1, &sa, NULL);
+	sa.sa_flags = 0;
 	/* These need to be last since they are used later */
 	sa.sa_handler = term_handler;
 	sigaction(SIGTERM, &sa, NULL);
@@ -980,7 +1201,7 @@ int main(int argc, const char *argv[])
 	if (limit.rlim_max >= 16384)
 		limit.rlim_cur = limit.rlim_max;
 	else
-		limit.rlim_max = limit.rlim_cur = 16834;
+		limit.rlim_max = limit.rlim_cur = 16384;
 
 	if (setrlimit(RLIMIT_NOFILE, &limit))
 		msg(LOG_WARNING, "Can't increase file number rlimit - %s",
@@ -1006,6 +1227,8 @@ int main(int argc, const char *argv[])
 		set_message_mode(MSG_SYSLOG, DBG_NO);
 		openlog("fapolicyd", LOG_PID, LOG_DAEMON);
 	}
+	state_report_log_reset_strategy(config.reset_strategy);
+	decision_timing_apply_config(config.timing_collection);
 
 	// Set the exit function so there is always a fifo cleanup
 	if (atexit(unlink_fifo)) {
@@ -1047,7 +1270,15 @@ int main(int argc, const char *argv[])
 	install_syscall_filter();
 
 	// Setup lru caches
-	init_event_system(&config);
+	if (init_event_system(&config)) {
+		msg(LOG_ERR, "Cannot initialize event caches");
+		destroy_rules();
+		destroy_fs_list(&filesystems);
+		destroy_fs_list(&ignored_mounts);
+		free_daemon_config(&config);
+		unlink(pidfile);
+		exit(1);
+	}
 
 	// Init the database
 	if (init_database(&config)) {
@@ -1061,14 +1292,43 @@ int main(int argc, const char *argv[])
 	}
 
 	// Init the file test libraries
-	file_init();
+	if (file_init()) {
+		// file_init cleans up on failure - skip
+		destroy_event_system();
+		destroy_rules();
+		destroy_fs_list(&filesystems);
+		destroy_fs_list(&ignored_mounts);
+		free_daemon_config(&config);
+		unlink(pidfile);
+		exit(1);
+	}
 
 	// Initialize the file watch system
 	pfd[0].fd = open(mounts, O_RDONLY);
+	if (pfd[0].fd < 0) {
+		msg(LOG_ERR, "Cannot open mounts file %s (%s)",
+			mounts, strerror(errno));
+		file_close();
+		close_database();
+		destroy_event_system();
+		destroy_rules();
+		destroy_fs_list(&filesystems);
+		destroy_fs_list(&ignored_mounts);
+		free_daemon_config(&config);
+		unlink(pidfile);
+		exit(1);
+	}
 	pfd[0].events = POLLPRI;
 	handle_mounts(pfd[0].fd);
 	pfd[1].fd = init_fanotify(&config, m);
 	pfd[1].events = POLLIN;
+#ifdef FAPOLICYD_ENABLE_FANOTIFY_FS_ERROR
+	pfd[2].fd = fanotify_fs_error_fd();
+	if (pfd[2].fd >= 0) {
+		pfd[2].events = POLLIN;
+		pfd_count = 3;
+	}
+#endif
 
 	msg(LOG_INFO, "Starting to listen for events");
 	while (!stop) {
@@ -1078,7 +1338,7 @@ int main(int argc, const char *argv[])
 			msg(LOG_DEBUG, "Got SIGHUP");
 			maybe_start_reconfigure_thread();
 		}
-		rc = poll(pfd, 2, -1);
+		rc = poll(pfd, pfd_count, -1);
 
 #ifdef DEBUG
 		msg(LOG_DEBUG, "Main poll interrupted");
@@ -1098,6 +1358,9 @@ int main(int argc, const char *argv[])
 			if (pfd[1].revents & POLLIN) {
 				handle_events();
 			}
+			if (pfd_count > 2 && pfd[2].revents & POLLIN) {
+				fanotify_fs_error_handle_events();
+			}
 			if (pfd[0].revents & POLLPRI) {
 				msg(LOG_DEBUG, "Mount change detected");
 				maybe_start_mounts_thread(pfd[0].fd);
@@ -1115,6 +1378,7 @@ int main(int argc, const char *argv[])
 		}
 	}
 	msg(LOG_INFO, "shutting down...");
+	wait_for_mounts_thread();
 	shutdown_fanotify(m);
 	close(pfd[0].fd);
 	file_close();

@@ -25,23 +25,34 @@
 #ifndef QUEUE_HEADER
 #define QUEUE_HEADER
 
+#include <stdint.h>
 #include <stdio.h>
-#include <sys/types.h>
-#include <sys/fanotify.h>
 #include <stdatomic.h>
 #include <semaphore.h>
 #include <time.h>
+#include "decision-event.h"
 #include "gcc-attributes.h"
+
+struct queue_entry;
 
 struct queue
 {
 	/* Ring buffer of fanotify events */
-	struct fanotify_event_metadata *events;
+	struct queue_entry *events;
 	size_t num_entries;
 	atomic_uint q_next;
 	atomic_uint q_last;
 	atomic_uint queue_length;
-        sem_t sem;
+	atomic_uint max_depth;
+	atomic_ulong full_count;
+	sem_t sem;
+};
+
+struct queue_metrics
+{
+	unsigned int current_depth;
+	unsigned int max_depth;
+	unsigned long full_count;
 };
 
 /* Close Q. */
@@ -51,20 +62,36 @@ void q_close(struct queue *q);
 struct queue *q_open(size_t num_entries) __attribute_malloc__
 		     __attr_dealloc (q_close, 1);
 
-/* Write out q_depth */
-void q_report(FILE *f);
+/* Copy queue metrics into METRICS. */
+void q_metrics_snapshot(const struct queue *q, struct queue_metrics *metrics);
+
+/* Copy queue metrics into METRICS and optionally reset interval counters. */
+void q_metrics_snapshot_reset(struct queue *q, struct queue_metrics *metrics,
+		int reset);
+
+/* Copy and reset only the max depth counter. */
+unsigned int q_max_depth_snapshot_reset(struct queue *q);
+
+/* Copy the max depth counter and restore SAVED if it was larger. */
+unsigned int q_max_depth_snapshot_restore(struct queue *q, unsigned int saved);
+
+/* Write queue metrics using the current text report format. */
+void q_metrics_report(FILE *f, const struct queue_metrics *metrics);
+
+/* Write out queue metrics for Q. */
+void q_report(FILE *f, const struct queue *q);
 
 /* Add DATA to tail of Q. Return 0 on success, -1 on error and set errno. */
-int q_enqueue(struct queue *q, const struct fanotify_event_metadata *data);
+int q_enqueue(struct queue *q, const decision_event_t *data);
 
 /* Remove one event from Q, storing it into DATA. Return 1 on success or 0 if
  * the queue is empty. */
-int q_dequeue(struct queue *q, struct fanotify_event_metadata *data);
+int q_dequeue(struct queue *q, decision_event_t *data);
 
 /* Remove one event from Q, blocking until timeout. On success return 1. On
  * timeout return 0 and set errno to ETIMEDOUT. */
- int q_timed_dequeue(struct queue *q, struct fanotify_event_metadata *data,
-		     const struct timespec *ts);
+int q_timed_dequeue(struct queue *q, decision_event_t *data,
+		    const struct timespec *ts);
 
 /* Wake up anyone waiting on the queue. */
 void q_shutdown(struct queue *q);

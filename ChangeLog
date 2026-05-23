@@ -1,3 +1,42 @@
+1.5
+- Increase the line length of config files (Renaud Métrich)
+- Add fapolicyd-cli --check-rules to validate rules
+- Fix fapolicyd-cli --check-rules --lint without an explicit path
+- Add fapolicyd-perf-test for QE purposes
+- Make fapolicyd rule reload transactional
+- Detect and handle FAN_Q_OVERFLOW in fapolicyd
+- Collect metrics around decision replies that fail (Reply Errors)
+- Collect metrics around default-allow decisions
+- Document metrics in fapolicyd.state
+- Add --reset-metrics to fapolicayd-cli and reset_strategy to fapolicyd.conf
+- Add a decision timing framework to fapolicyd
+- Add --timing-start/--timing-stop to fapolicyd-cli
+- fapolicyd, remove deprecated options: --boost, --group, --queue, and --user
+- Add stress test harness
+- fapolicyd, add deferal mechanism for inbound events that evict building events
+- Evict traced and stale subjects if there collision while building the event
+- Add per-rule hit counters state report to improve observability.
+- Add per-attribute cache hit and lookup counters to improve observability.
+- Split CLI state and metrics reports
+
+1.4.5
+- Inform the admin symlinks were skipped when adding paths
+- Avoid large mount options in the realtime mounts code
+- Fix cli --update causing fatal error in the damon (#399)
+
+1.4.4
+- Fix races and shutdown hazards in trust database updates
+- Fix races in rules reload and mount handling
+- Harden LMDB error handling to avoid corruption and stale state
+- Fix long-path trust hashing collisions
+- Improve parsing and validation of trust data inputs
+- Add support for SHA512 hashes in integrity data parsing
+- Improve shell script, R, and ELF MIME detection
+- Fix rule matching for set-based untrusted/execdirs checks
+- Improve verification of deleted paths and trust-file names
+- Fix fapolicyd-cli --check-ignore_mounts parsing with --verbose
+- Stop fapolicyd-cli --file from accepting special files
+
 1.4.3
 - Fix missing allow decision in fapolicyd-cli --test-filter
 - Update the trust-db filter rules to add and drop some things

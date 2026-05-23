@@ -98,7 +98,11 @@ static int rpm_sha256_only_parser(const struct nv_pair *nv, int line,
 static int fs_mark_parser(const struct nv_pair *nv, int line,
 		conf_t *config);
 static int report_interval_parser(const struct nv_pair *nv, int line,
-        conf_t *config);
+		conf_t *config);
+static int reset_strategy_parser(const struct nv_pair *nv, int line,
+		conf_t *config);
+static int timing_collection_parser(const struct nv_pair *nv, int line,
+		conf_t *config);
 
 static const struct kw_pair keywords[] =
 {
@@ -120,6 +124,8 @@ static const struct kw_pair keywords[] =
   {"rpm_sha256_only", rpm_sha256_only_parser},
   {"allow_filesystem_mark",	fs_mark_parser },
   {"report_interval",	report_interval_parser },
+  {"reset_strategy",	reset_strategy_parser },
+  {"timing_collection",	timing_collection_parser },
   { NULL,		NULL }
 };
 
@@ -151,14 +157,16 @@ static void clear_daemon_config(conf_t *config)
 		strdup("rule,dec,perm,auid,pid,exe,:,path,ftype");
 	config->rpm_sha256_only = 0;
 	config->allow_filesystem_mark = 0;
-    config->report_interval = 0;
+	config->report_interval = 0;
+	config->reset_strategy = RESET_NEVER;
+	config->timing_collection = TIMING_COLLECTION_OFF;
 }
 
 int load_daemon_config(conf_t *config)
 {
 	int fd, lineno = 1;
 	FILE *f;
-	char buf[160];
+	char buf[8192];
 
 	clear_daemon_config(config);
 
@@ -572,9 +580,66 @@ static int ignore_mounts_parser(const struct nv_pair *nv, int line,
 }
 
 static int report_interval_parser(const struct nv_pair *nv, int line,
-        conf_t *config)
+		conf_t *config)
 {
-    return unsigned_int_parser(&(config->report_interval), nv->value, line);
+	return unsigned_int_parser(&(config->report_interval), nv->value, line);
+}
+
+static const struct nv_list reset_strategies[] =
+{
+  {"never",	RESET_NEVER },
+  {"auto",	RESET_AUTO },
+  {"manual",	RESET_MANUAL },
+  { NULL,	0 }
+};
+
+/*
+ * reset_strategy_parser - parse metrics reset strategy.
+ * @nv: name/value pair describing the option.
+ * @line: line number where the option was found.
+ * @config: configuration structure to update.
+ * Returns 0 on success and 1 when the value is unknown.
+ */
+static int reset_strategy_parser(const struct nv_pair *nv, int line,
+		conf_t *config)
+{
+	for (int i = 0; reset_strategies[i].name != NULL; i++) {
+		if (strcasecmp(nv->value, reset_strategies[i].name) == 0) {
+			config->reset_strategy = reset_strategies[i].option;
+			return 0;
+		}
+	}
+
+	msg(LOG_ERR, "Option %s not found - line %d", nv->value, line);
+	return 1;
+}
+
+static const struct nv_list timing_collections[] =
+{
+  {"off",	TIMING_COLLECTION_OFF },
+  {"manual",	TIMING_COLLECTION_MANUAL },
+  { NULL,	0 }
+};
+
+/*
+ * timing_collection_parser - parse timing collection control mode.
+ * @nv: name/value pair describing the option.
+ * @line: line number where the option was found.
+ * @config: configuration structure to update.
+ * Returns 0 on success and 1 when the value is unknown.
+ */
+static int timing_collection_parser(const struct nv_pair *nv, int line,
+		conf_t *config)
+{
+	for (int i = 0; timing_collections[i].name != NULL; i++) {
+		if (strcasecmp(nv->value, timing_collections[i].name) == 0) {
+			config->timing_collection = timing_collections[i].option;
+			return 0;
+		}
+	}
+
+	msg(LOG_ERR, "Option %s not found - line %d", nv->value, line);
+	return 1;
 }
 
 
@@ -608,7 +673,7 @@ static int integrity_parser(const struct nv_pair *nv, int line,
 			if (config->integrity == IN_IMA) {
 				int fd = open("/bin/sh", O_RDONLY);
 				if (fd >= 0) {
-					char sha[65];
+					char sha[FILE_DIGEST_STRING_MAX];
 					file_hash_alg_t alg;
 
 					int rc = get_ima_hash(fd, &alg, sha);
@@ -637,6 +702,32 @@ const char *lookup_integrity(unsigned value)
 		return NULL;
 
 	return integrity_schemes[value].name;
+}
+
+/*
+ * lookup_reset_strategy - return the reset strategy name.
+ * @value: reset_strategy_t value to describe.
+ * Returns the strategy name, or NULL when the value is unknown.
+ */
+const char *lookup_reset_strategy(unsigned value)
+{
+	if (value > RESET_MANUAL)
+		return NULL;
+
+	return reset_strategies[value].name;
+}
+
+/*
+ * lookup_timing_collection - return the timing collection mode name.
+ * @value: timing_collection_t value to describe.
+ * Returns the timing mode name, or NULL when the value is unknown.
+ */
+const char *lookup_timing_collection(unsigned value)
+{
+	if (value > TIMING_COLLECTION_MANUAL)
+		return NULL;
+
+	return timing_collections[value].name;
 }
 
 static int syslog_format_parser(const struct nv_pair *nv, int line,

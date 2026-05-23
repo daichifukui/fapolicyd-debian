@@ -31,6 +31,7 @@
 #include <pwd.h>
 #include <grp.h>
 #include <ctype.h>
+#include <stdint.h>
 
 #include "attr-sets.h"
 #include "policy.h"
@@ -48,6 +49,12 @@
 //#define DEBUG
 #define UNUSED 0xFF
 
+enum rule_parse_result {
+	RULE_PARSE_SKIP = -1,
+	RULE_PARSE_OK = 0,
+	RULE_PARSE_ERROR = 1
+};
+
 // Pattern detection
 #define SYSTEM_LD_CACHE "/etc/ld.so.cache"
 #define PATTERN_NORMAL_STR "normal"
@@ -59,20 +66,21 @@
 #define PATTERN_LD_PRELOAD_STR "ld_preload"
 #define PATTERN_LD_PRELOAD_VAL 3
 
-static unsigned int proc_status_mask;
-
-static int assign_subject(lnode *n, int type, const char *ptr2, int lineno)
-	__wur;
-static int assign_object(lnode *n, int type, const char *ptr2, int lineno)
-	__wur;
+static int assign_subject(llist *l, lnode *n, int type,
+			  const char *ptr2, int lineno) __wur;
+static int assign_object(llist *l, lnode *n, int type,
+			 const char *ptr2, int lineno) __wur;
 
 int rules_create(llist *l)
 {
 	l->head = NULL;
 	l->cur = NULL;
 	l->cnt = 0;
+	l->sets = attr_sets_create();
+	if (!l->sets)
+		return 1;
 
-	proc_status_mask = 0;
+	l->proc_status_mask = 0;
 
 	return  0;
 }
@@ -273,12 +281,14 @@ static const char *data_type_to_name(int type)
 	}
 }
 
-static int assign_subject(lnode *n, int type, const char *ptr2, int lineno)
+static int assign_subject(llist *l, lnode *n, int type,
+			  const char *ptr2, int lineno)
 {
-	size_t index = 0;
-
 	// assign the subject
 	unsigned int i = n->s_count;
+	attr_sets_t *sets = l->sets;
+	attr_sets_entry_t *set = NULL;
+	attr_sets_entry_t *owned_set = NULL;
 
 	sanity_check_node(n, "assign_subject - 1");
 	n->s[i].type = type;
@@ -286,13 +296,13 @@ static int assign_subject(lnode *n, int type, const char *ptr2, int lineno)
 	// Opportunistically mark the fields that might be needed for
 	// rule evaluation so that we gather them all at once later.
 	if (type == UID)
-		proc_status_mask |= PROC_STAT_UID;
+		l->proc_status_mask |= PROC_STAT_UID;
 	else if (type == PPID)
-		proc_status_mask |= PROC_STAT_PPID;
+		l->proc_status_mask |= PROC_STAT_PPID;
 	else if (type == GID)
-		proc_status_mask |= PROC_STAT_GID;
+		l->proc_status_mask |= PROC_STAT_GID;
 	else if (type == COMM)
-		proc_status_mask |= PROC_STAT_COMM;
+		l->proc_status_mask |= PROC_STAT_COMM;
 
 	char *ptr, *saved, *tmp = strdup(ptr2);
 	if (tmp == NULL) {
@@ -312,28 +322,29 @@ static int assign_subject(lnode *n, int type, const char *ptr2, int lineno)
 			goto free_and_error;
 		}
 
-		index = search_attr_set_by_name(defined_set);
-		if (!index) {
+		set = attr_sets_find(sets, defined_set);
+		if (!set) {
 			msg(LOG_ERR, "rules: line:%d: assign_subject: "
 				"set \'%s\' was not defined before",
 				lineno, defined_set);
 			goto free_and_error;
 		}
 
-		attr_sets_entry_t * set = get_attr_set(index);
-		if (!set)
-			goto free_and_error;
-
 		// we cannot assign any set to these attributes
 		if (type == SUBJ_TRUST || type == PATTERN) {
 			msg(LOG_ERR, "rules: line:%d: assign_subject: "
 				"cannot assign any set to %s",
-			    lineno, subj_val_to_name(type, RULE_FMT_COLON));
+				lineno, subj_val_to_name(type, RULE_FMT_COLON));
 			goto free_and_error;
 		}
 
-		if (type <= PPID) {
-			int expected = (type == PID || type == PPID) ? SIGNED : UNSIGNED;
+		/*
+		 * GID is a numeric subject attribute, but its enum value lives
+		 * below the string attributes after SUBJ_TRUST.
+		 */
+		if (type <= PPID || type == GID) {
+			int expected = (type == PID || type == PPID) ?
+							SIGNED : UNSIGNED;
 			if (set->type != expected) {
 				msg(LOG_ERR, "rules: line:%d: assign_subject: "
 					"cannot assign %%%s which has %s type "
@@ -357,7 +368,7 @@ static int assign_subject(lnode *n, int type, const char *ptr2, int lineno)
 		}
 
 
-		n->s[i].gr_index = index;
+		n->s[i].set = set;
 		goto finalize;
 	}
 
@@ -383,11 +394,8 @@ static int assign_subject(lnode *n, int type, const char *ptr2, int lineno)
 		int set_type = (n->s[i].type == PID ||
 				n->s[i].type == PPID) ? SIGNED : UNSIGNED;
 
-		if (add_attr_set(name, set_type, &index)) {
-			goto free_and_error;
-		}
-
-		attr_sets_entry_t * set = get_attr_set(index);
+		owned_set = attr_set_create(name, set_type);
+		set = owned_set;
 		if (!set)
 			goto free_and_error;
 
@@ -407,7 +415,7 @@ static int assign_subject(lnode *n, int type, const char *ptr2, int lineno)
 							"Error converting val (%s) in line %d",
 							ptr, lineno);
 						goto free_and_error;
-					} else if (append_int_attr_set(set,
+					} else if (attr_set_append_int(set,
 							(int64_t)val)) {
 						goto free_and_error;
 					}
@@ -427,7 +435,7 @@ static int assign_subject(lnode *n, int type, const char *ptr2, int lineno)
 							"Error converting val (%s) in line %d",
 							ptr, lineno);
 						goto free_and_error;
-					} else if (append_int_attr_set(set,
+					} else if (attr_set_append_int(set,
 							(int64_t)val)) {
 						goto free_and_error;
 					}
@@ -445,7 +453,7 @@ static int assign_subject(lnode *n, int type, const char *ptr2, int lineno)
 				unsigned int val = pw->pw_uid;
 				endpwent();
 
-				if (append_int_attr_set(set, (int64_t)val))
+				if (attr_set_append_int(set, (int64_t)val))
 					goto free_and_error;
 
 			} else if (n->s[i].type == GID) {
@@ -458,13 +466,16 @@ static int assign_subject(lnode *n, int type, const char *ptr2, int lineno)
 				unsigned int val = gr->gr_gid;
 				endgrent();
 
-				if (append_int_attr_set(set, (int64_t)val))
+				if (attr_set_append_int(set, (int64_t)val))
 					goto free_and_error;
 			}
 
 			ptr = strtok_r(NULL, ",", &saved);
 		}
-		n->s[i].gr_index = index;
+		if (attr_sets_add(sets, set))
+			goto free_and_error;
+		n->s[i].set = set;
+		owned_set = NULL;
 		break;
 
 	} // case
@@ -530,21 +541,23 @@ static int assign_subject(lnode *n, int type, const char *ptr2, int lineno)
 	case EXE:
 	case EXE_DIR:
 	case EXE_TYPE: {
-		if (add_attr_set(name, STRING, &index)) {
-			goto free_and_error;
-		}
-
-		attr_sets_entry_t * set = get_attr_set(index);
+		owned_set = attr_set_create(name, STRING);
+		set = owned_set;
 		if (!set)
 			goto free_and_error;
 
 		ptr = strtok_r(tmp, ",", &saved);
 		while (ptr) {
-			append_str_attr_set(set, ptr);
+			if (!attr_set_check_str(set, ptr) &&
+			    attr_set_append_str(set, ptr))
+				goto free_and_error;
 			ptr = strtok_r(NULL, ",", &saved);
 		}
 
-		n->s[i].gr_index = index;
+		if (attr_sets_add(sets, set))
+			goto free_and_error;
+		n->s[i].set = set;
+		owned_set = NULL;
 		break;
 	} // case
 
@@ -563,18 +576,21 @@ finalize:
 	sanity_check_node(n, "assign_subject - 2");
 	return 0;
 
-free_and_error:
+ free_and_error:
+	attr_set_destroy(owned_set);
 	free(tmp);
 	return 1;
 }
 
 
-static int assign_object(lnode *n, int type, const char *ptr2, int lineno)
+static int assign_object(llist *l, lnode *n, int type,
+			 const char *ptr2, int lineno)
 {
 	// assign the object
 	unsigned int i = n->o_count;
-
-	size_t index = 0;
+	attr_sets_t *sets = l->sets;
+	attr_sets_entry_t *set = NULL;
+	attr_sets_entry_t *owned_set = NULL;
 
 	sanity_check_node(n, "assign_object - 1");
 	n->o[i].type = type;
@@ -597,17 +613,13 @@ static int assign_object(lnode *n, int type, const char *ptr2, int lineno)
 			goto free_and_error;
 		}
 
-		index = search_attr_set_by_name(defined_set);
-		if (!index) {
+		set = attr_sets_find(sets, defined_set);
+		if (!set) {
 			msg(LOG_ERR, "rules: line:%d: assign_object: "
 				"set \'%s\' was not defined before",
 				lineno, defined_set);
 			goto free_and_error;
 		}
-
-		attr_sets_entry_t * set = get_attr_set(index);
-		if (!set)
-			goto free_and_error;
 
 		// we cannot assign any set to these attributes
 		if (type == OBJ_TRUST) {
@@ -627,7 +639,7 @@ static int assign_object(lnode *n, int type, const char *ptr2, int lineno)
 		}
 
 
-		n->o[i].gr_index = index;
+		n->o[i].set = set;
 		goto finalize;
 	}
 
@@ -676,23 +688,24 @@ static int assign_object(lnode *n, int type, const char *ptr2, int lineno)
 	case PATH:
 	case DEVICE:
 	case FTYPE:
-	case FILE_HASH:
-	case FMODE: {
-		if (add_attr_set(name, STRING, &index)) {
-			goto free_and_error;
-		}
-
-		attr_sets_entry_t * set = get_attr_set(index);
+	case FILE_HASH: {
+		owned_set = attr_set_create(name, STRING);
+		set = owned_set;
 		if (!set)
 			goto free_and_error;
 
 		ptr = strtok_r(tmp, ",", &saved);
 		while (ptr) {
-			append_str_attr_set(set, ptr);
+			if (!attr_set_check_str(set, ptr) &&
+			    attr_set_append_str(set, ptr))
+				goto free_and_error;
 			ptr = strtok_r(NULL, ",", &saved);
 		}
 
-		n->o[i].gr_index = index;
+		if (attr_sets_add(sets, set))
+			goto free_and_error;
+		n->o[i].set = set;
+		owned_set = NULL;
 
 		break;
 	} // case
@@ -701,7 +714,7 @@ static int assign_object(lnode *n, int type, const char *ptr2, int lineno)
 	default: {
 		msg(LOG_ERR, "assign_object: fatal error "
 			"-> this should not happen!");
-			goto free_and_error;
+		goto free_and_error;
 	} // case
 
 	} // switch
@@ -714,12 +727,13 @@ static int assign_object(lnode *n, int type, const char *ptr2, int lineno)
 	return 0;
 
  free_and_error:
+	attr_set_destroy(owned_set);
 	free(tmp);
 	return 1;
 }
 
 
-static int parse_new_format(lnode *n, int lineno)
+static int parse_new_format(llist *l, lnode *n, int lineno)
 {
 	int state = 0;  // 0 == subj, 1 == obj
 	char *ptr;
@@ -739,8 +753,8 @@ static int parse_new_format(lnode *n, int lineno)
 						ptr, lineno);
 					return 1;
 				}
-				if (assign_subject(n, type, ptr2, lineno) == 3)
-					return -1;
+				if (assign_subject(l, n, type, ptr2, lineno))
+					return 1;
 			} else {
 				type = obj_name_to_val(ptr);
 				if (type == -1) {
@@ -748,18 +762,21 @@ static int parse_new_format(lnode *n, int lineno)
 					"Field type (%s) is unknown in line %d",
 						ptr, lineno);
 					return 2;
-				} else
-					assign_object(n, type, ptr2, lineno);
+				} else if (assign_object(l, n, type, ptr2,
+							 lineno))
+					return 1;
 			}
 		} else if (state == 0 && strcmp(ptr, ":") == 0)
 			state = 1;
 		else if (strcmp(ptr, "all") == 0) {
 			if (state == 0) {
 				type = ALL_SUBJ;
-				assign_subject(n, type, "", lineno);
+				if (assign_subject(l, n, type, "", lineno))
+					return 1;
 			} else {
 				type = ALL_OBJ;
-				assign_object(n, type, "", lineno);
+				if (assign_object(l, n, type, "", lineno))
+					return 1;
 			}
 		} else {
 			msg(LOG_ERR, "'=' is missing for field %s, in line %d",
@@ -770,9 +787,24 @@ static int parse_new_format(lnode *n, int lineno)
 	return 0;
 }
 
-static int parse_set_line(const char * line, int lineno)
+/*
+ * parse_set_line - parse an attribute set definition
+ * @sets: rule-load registry that owns named sets
+ * @line: rule file line that starts with a '%' set name
+ * @lineno: rule file line number used for diagnostics
+ *
+ * The parser validates the set name, infers whether the values are strings
+ * or integers, creates the set, and appends every parsed value. Set lines
+ * define parser state only; they do not become policy rule nodes.
+ *
+ * Returns: 0 on success, 1 on parse or allocation errors.
+ */
+static int parse_set_line(attr_sets_t *sets, const char *line, int lineno)
 {
-	if (!line) return -1; // for sure
+	attr_sets_entry_t *set = NULL;
+
+	if (!line)
+		return 1;
 
 	char * l = strdup(line);
 	if (!l) {
@@ -795,11 +827,7 @@ static int parse_set_line(const char * line, int lineno)
 	        goto free_and_error;
 	}
 
-	size_t index = 0;
-
-	index = search_attr_set_by_name(name);
-	// looking for non zero result
-	if (index) {
+	if (attr_sets_find(sets, name)) {
 		msg(LOG_ERR, "rules.conf:%d: parse_set_line: "
 			"set %s was already defined!", lineno, name);
 		goto free_and_error;
@@ -851,11 +879,7 @@ static int parse_set_line(const char * line, int lineno)
 	free(values);
 	values = NULL;
 
-	if (add_attr_set(name, type, &index)) {
-		goto free_and_error;
-	}
-
-	attr_sets_entry_t * set = get_attr_set(index);
+	set = attr_set_create(name, type);
 	if (!set)
 		goto free_and_error;
 
@@ -867,7 +891,7 @@ static int parse_set_line(const char * line, int lineno)
 			continue;
 		}
 		if (type == STRING) {
-			if (append_str_attr_set(set, ptr))
+			if (attr_set_append_str(set, ptr))
 				goto free_and_error;
 		} else if (type == SIGNED) {
 			errno = 0;
@@ -877,8 +901,7 @@ static int parse_set_line(const char * line, int lineno)
 					"Error converting val (%s) in line %d",
 					ptr, lineno);
 				goto free_and_error;
-			} else if (append_int_attr_set(set,
-					(int64_t)val))
+			} else if (attr_set_append_int(set, (int64_t)val))
 				goto free_and_error;
 
 		} else if (type == UNSIGNED) {
@@ -895,29 +918,45 @@ static int parse_set_line(const char * line, int lineno)
 					"Error converting val (%s) in line %d",
 					ptr, lineno);
 				goto free_and_error;
-			} else if (append_int_attr_set(set,
-					(int64_t)val))
+			} else if (attr_set_append_int(set, (int64_t)val))
 				goto free_and_error;
 		}
 		ptr = strtok_r(NULL, ",", &saved);
 	}
 
+	if (attr_sets_add(sets, set))
+		goto free_and_error;
+	set = NULL;
+
 	free(l);
-	return -1;
+	return 0;
 
  free_and_error:
+	attr_set_destroy(set);
 	free(l);
 	return 1;
 }
 
 /*
- * This function take a whole rule as input and parses it up.
- * Returns: -1 nothing, 0 OK, >0 error
+ * nv_split - parse one rule file line
+ * @sets: rule-load registry that owns parsed attribute sets
+ * @buf: mutable rule file line to parse
+ * @n: rule node populated when the line contains a policy rule
+ * @lineno: rule file line number used for diagnostics
+ *
+ * Empty lines, comments, and attribute set definitions are handled by the
+ * parser but should not be appended as policy rule nodes. Those successful
+ * non-rule lines return RULE_PARSE_SKIP.
+ *
+ * Returns: RULE_PARSE_OK when @n contains a rule, RULE_PARSE_SKIP when the
+ * line should not append a rule node, or RULE_PARSE_ERROR on parse failure.
  */
-static int nv_split(char *buf, lnode *n, int lineno)
+static enum rule_parse_result nv_split(llist *l, char *buf, lnode *n,
+				       int lineno)
 {
 	char *ptr, *ptr2;
 	rformat_t format = RULE_FMT_ORIG;
+	attr_sets_t *sets = l->sets;
 
 	if (strchr(buf, ':'))
 		format = RULE_FMT_COLON;
@@ -925,18 +964,21 @@ static int nv_split(char *buf, lnode *n, int lineno)
 
 	ptr = strtok(buf, " ");
 	if (ptr == NULL)
-		return -1; /* If there's nothing, go to next line */
+		return RULE_PARSE_SKIP;
 	if (ptr[0] == '#')
-		return -1; /* If there's a comment, go to next line */
-	if (ptr[0] == '%')
-		return parse_set_line(ptr, lineno);
+		return RULE_PARSE_SKIP;
+	if (ptr[0] == '%') {
+		if (parse_set_line(sets, ptr, lineno))
+			return RULE_PARSE_ERROR;
+		return RULE_PARSE_SKIP;
+	}
 
 	// Load decision
 	n->d = dec_name_to_val(ptr);
 	if ((int)n->d == -1) {
 		msg(LOG_ERR, "Invalid decision (%s) in line %d",
 				ptr, lineno);
-		return 1;
+		return RULE_PARSE_ERROR;
 	}
 
 	// Default access permission is open
@@ -959,7 +1001,7 @@ static int nv_split(char *buf, lnode *n, int lineno)
 						msg(LOG_ERR,
 				"Access permission (%s) is unknown in line %d",
 							ptr2, lineno);
-						return 2;
+						return RULE_PARSE_ERROR;
 					}
 				} else {
 					type = subj_name_to_val(ptr, 2);
@@ -967,13 +1009,14 @@ static int nv_split(char *buf, lnode *n, int lineno)
 						msg(LOG_ERR,
 					"Field type (%s) is unknown in line %d",
 							ptr, lineno);
-						return 1;
+						return RULE_PARSE_ERROR;
 					}
-					if (assign_subject(n, type, ptr2,
-								lineno) == 3)
-						return -1;
+					if (assign_subject(l, n, type, ptr2,
+							   lineno))
+						return RULE_PARSE_ERROR;
 				}
-				parse_new_format(n, lineno);
+				if (parse_new_format(l, n, lineno))
+					return RULE_PARSE_ERROR;
 				goto finish_up;
 			}
 			type = subj_name_to_val(ptr, format);
@@ -983,28 +1026,30 @@ static int nv_split(char *buf, lnode *n, int lineno)
 					msg(LOG_ERR,
 					"Field type (%s) is unknown in line %d",
 						ptr, lineno);
-					return 3;
-				} else
-					assign_object(n, type, ptr2, lineno);
-			} else
-				if (assign_subject(n, type, ptr2, lineno) == 3)
-					return -1;
+					return RULE_PARSE_ERROR;
+				} else if (assign_object(l, n, type, ptr2,
+							 lineno))
+					return RULE_PARSE_ERROR;
+			} else if (assign_subject(l, n, type, ptr2, lineno))
+				return RULE_PARSE_ERROR;
 		} else if (strcmp(ptr, "all") == 0) {
 			if (n->s_count == 0) {
 				type = ALL_SUBJ;
-				assign_subject(n, type, "", lineno);
+				if (assign_subject(l, n, type, "", lineno))
+					return RULE_PARSE_ERROR;
 			} else if (n->o_count == 0) {
 				type = ALL_OBJ;
-				assign_object(n, type, "", lineno);
+				if (assign_object(l, n, type, "", lineno))
+					return RULE_PARSE_ERROR;
 			} else {
 				msg(LOG_ERR,
 			"All can only be used in place of a subject or object");
-				return 4;
+				return RULE_PARSE_ERROR;
 			}
 		} else {
 			msg(LOG_ERR, "'=' is missing for field %s, in line %d",
 				ptr, lineno);
-			return 5;
+			return RULE_PARSE_ERROR;
 		}
 	}
 
@@ -1012,13 +1057,13 @@ finish_up:
 	// do one last sanity check for missing subj or obj
 	if (n->s_count == 0) {
 		msg(LOG_ERR, "Subject is missing in line %d", lineno);
-		return 6;
+		return RULE_PARSE_ERROR;
 	}
 	if (n->o_count == 0) {
 		msg(LOG_ERR, "Object is missing in line %d", lineno);
-		return 7;
+		return RULE_PARSE_ERROR;
 	}
-	return 0;
+	return RULE_PARSE_OK;
 }
 
 
@@ -1029,7 +1074,7 @@ int rules_append(llist *l, char *buf, unsigned int lineno)
 	lnode* newnode;
 
 	sanity_check_list(l, "rules_append - 1");
-	if (buf) { // parse up the rule
+	if (buf && l->sets) { // parse up the rule
 		unsigned int i;
 		newnode = malloc(sizeof(lnode));
 		if (newnode == NULL)
@@ -1038,17 +1083,26 @@ int rules_append(llist *l, char *buf, unsigned int lineno)
 		memset(newnode, 0, sizeof(lnode));
 		newnode->s_count = 0;
 		newnode->o_count = 0;
+		atomic_init(&newnode->hits, 0);
+		newnode->text = strdup(buf);
+		if (newnode->text == NULL) {
+			free(newnode);
+			return 1;
+		}
 		for (i=0; i<MAX_FIELDS; i++) {
 			newnode->s[i].type = UNUSED;
 			newnode->o[i].type = UNUSED;
 		}
-		int rc = nv_split(buf, newnode, lineno);
-		if (rc) {
+		enum rule_parse_result rc = nv_split(l, buf, newnode,
+						     lineno);
+		if (rc == RULE_PARSE_SKIP) {
+			free(newnode->text);
 			free(newnode);
-			if (rc < 0)
-				return 0;
-			else
-				return 1;
+			return 0;
+		} else if (rc == RULE_PARSE_ERROR) {
+			free(newnode->text);
+			free(newnode);
+			return 1;
 		}
 	} else
 		return 1;
@@ -1303,7 +1357,7 @@ static int check_subject(lnode *r, event_t *e)
 		// numbers -> multiple value
 		case AUID:
 		case SESSIONID: {
-			if (!check_int_attr_set(r->s[cnt].set,
+			if (!attr_set_check_int(r->s[cnt].set,
 						(int64_t)subj->uval))
 				return 0;
 			break;
@@ -1322,7 +1376,7 @@ static int check_subject(lnode *r, event_t *e)
 			break;
 		case PID:
 		case PPID: {
-			if (!check_int_attr_set(r->s[cnt].set,
+			if (!attr_set_check_int(r->s[cnt].set,
 						(int64_t)subj->pid))
 				return 0;
  			break;
@@ -1360,22 +1414,35 @@ static int check_subject(lnode *r, event_t *e)
 
 
 		// regular strings -> multiple value
-		// simple presence check
 		case EXE: {
-			if (check_str_attr_set(r->s[cnt].set, "untrusted"))
-				if (is_subj_trusted(e))
-					return 0;
-		} // case
-
-		// fall through
-
-		case COMM:
-		case EXE_TYPE: {
 			if (!subj->str) {
 				break;
 			}
 
-			if (!check_str_attr_set(r->s[cnt].set, subj->str))
+			/*
+			 * "untrusted" is a macro-style match. If requested, and the
+			 * subject is not trusted, this attribute matches immediately.
+			 *
+			 * Otherwise, fall back to exact string match semantics so
+			 * explicit paths in the set continue to work.
+			 */
+			if (attr_set_check_str(r->s[cnt].set, "untrusted") &&
+			    !is_subj_trusted(e))
+				break;
+
+			if (!attr_set_check_str(r->s[cnt].set, subj->str))
+				return 0;
+
+			break;
+		} // case
+
+
+		case COMM:
+		case EXE_TYPE: {
+			if (!subj->str)
+				break;
+
+			if (!attr_set_check_str(r->s[cnt].set, subj->str))
 				return 0;
 
 			break;
@@ -1383,27 +1450,35 @@ static int check_subject(lnode *r, event_t *e)
 
 
 		case EXE_DIR: {
+			int macro_match = 0;
 
 			if (!subj->str) {
 				break;
 			}
 
-			if (check_str_attr_set(r->s[cnt].set, "execdirs"))
+			if (attr_set_check_str(r->s[cnt].set, "execdirs"))
 				if (check_dirs(1, subj->str))
-					return 0;
+					macro_match = 1;
 
-			if (check_str_attr_set(r->s[cnt].set, "systemdirs"))
+			if (attr_set_check_str(r->s[cnt].set, "systemdirs"))
 				if (check_dirs(0, subj->str))
-					return 0;
+					macro_match = 1;
 
 			// DEPRECATED
-			if (check_str_attr_set(r->s[cnt].set, "untrusted"))
-				if (is_subj_trusted(e))
-					return 0;
+			if (attr_set_check_str(r->s[cnt].set, "untrusted"))
+				if (!is_subj_trusted(e))
+					macro_match = 1;
+
+			/*
+			 * Macros are alternatives to literal directory prefixes.
+			 * If any macro matched, this attribute is satisfied.
+			 */
+			if (macro_match)
+				break;
 
 			// check partial match (via strncmp)
 			// subdir test
-			if (!check_pstr_attr_set(r->s[cnt].set, subj->str))
+			if (!attr_set_check_pstr(r->s[cnt].set, subj->str))
 				return 0;
 
 			break;
@@ -1459,7 +1534,7 @@ static decision_t check_object(lnode *r, event_t *e)
 
 		case FTYPE: {
 
-			if (check_str_attr_set(r->o[cnt].set, "any"))
+			if (attr_set_check_str(r->o[cnt].set, "any"))
 				break;
 		}
 
@@ -1469,7 +1544,7 @@ static decision_t check_object(lnode *r, event_t *e)
 		  // skip if fall through
 		  if (type == PATH) {
 			if (r->s[cnt].type == EXE || r->s[cnt].type == EXE_DIR)
-				if (check_str_attr_set(r->s[cnt].set,
+				if (attr_set_check_str(r->s[cnt].set,
 						       "untrusted"))
 					if (is_obj_trusted(e))
 						return 0;
@@ -1478,8 +1553,7 @@ static decision_t check_object(lnode *r, event_t *e)
 		// fall through
 
 		case DEVICE:
-		case FILE_HASH:
-		case FMODE: {
+		case FILE_HASH: {
 
 			if (!obj->o) {
 				// Treat errors as denial for file hash lookups
@@ -1488,7 +1562,7 @@ static decision_t check_object(lnode *r, event_t *e)
 				break;
 			}
 
-			if (!check_str_attr_set(r->o[cnt].set, obj->o))
+			if (!attr_set_check_str(r->o[cnt].set, obj->o))
 				return 0;
 
 			break;
@@ -1496,27 +1570,35 @@ static decision_t check_object(lnode *r, event_t *e)
 
 
 		case ODIR: {
+			int macro_match = 0;
 
 			if (!obj->o) {
 				break;
 			}
 
-			if (check_str_attr_set(r->o[cnt].set, "execdirs"))
+			if (attr_set_check_str(r->o[cnt].set, "execdirs"))
 				if (check_dirs(1, obj->o))
-					return 0;
+					macro_match = 1;
 
-			if (check_str_attr_set(r->o[cnt].set, "systemdirs"))
+			if (attr_set_check_str(r->o[cnt].set, "systemdirs"))
 				if (check_dirs(0, obj->o))
-					return 0;
+					macro_match = 1;
 
 			// DEPRECATED
-			if (check_str_attr_set(r->o[cnt].set, "untrusted"))
-				if (is_obj_trusted(e))
-					return 0;
+			if (attr_set_check_str(r->o[cnt].set, "untrusted"))
+				if (!is_obj_trusted(e))
+					macro_match = 1;
+
+			/*
+			 * Keep macro keywords and literal directory prefixes as
+			 * ORed alternatives for dir matching.
+			 */
+			if (macro_match)
+				break;
 
 			// check partial match (via strncmp)
 			// subdir test
-			if (!check_pstr_attr_set(r->o[cnt].set, obj->o))
+			if (!attr_set_check_pstr(r->o[cnt].set, obj->o))
 				return 0;
 
 			break;
@@ -1560,6 +1642,85 @@ decision_t rule_evaluate(lnode *r, event_t *e)
 	return r->d;
 }
 
+/*
+ * rules_record_hit - count a rule that made the final policy decision.
+ * @r: rule whose allow or deny decision ended evaluation.
+ *
+ * Rule hits are per active ruleset generation; publishing a new generation
+ * replaces the rule nodes and starts their counters at zero.
+ */
+void rules_record_hit(lnode *r)
+{
+	if (r)
+		atomic_fetch_add_explicit(&r->hits, 1, memory_order_relaxed);
+}
+
+/*
+ * rule_hits_snapshot - copy one rule hit counter and optionally reset it.
+ * @r: rule whose hit counter should be copied.
+ * @reset: non-zero resets the counter after copying.
+ * Returns the copied hit count.
+ */
+static unsigned long rule_hits_snapshot(lnode *r, int reset)
+{
+	if (reset)
+		return atomic_exchange_explicit(&r->hits, 0,
+						memory_order_relaxed);
+
+	return atomic_load_explicit(&r->hits, memory_order_relaxed);
+}
+
+/*
+ * rules_hits_report_reset - write per-rule hit counters in rule order.
+ * @f: output stream.
+ * @l: active rule list to report.
+ * @reset: non-zero resets counters after copying them.
+ *
+ * Returns nothing.
+ */
+void rules_hits_report_reset(FILE *f, const llist *l, int reset)
+{
+	lnode *r;
+	unsigned long max_hits = 0;
+	int hits_width;
+
+	if (f == NULL || l == NULL)
+		return;
+
+	for (r = rules_first_node(l); r; r = rules_next_node(r)) {
+		unsigned long hits = atomic_load_explicit(&r->hits,
+							memory_order_relaxed);
+
+		if (hits > max_hits)
+			max_hits = hits;
+	}
+
+	if (max_hits < 1000000UL)
+		hits_width = 6;
+	else if (max_hits <= UINT32_MAX)
+		hits_width = 10;
+	else
+		hits_width = 20;
+
+	for (r = rules_first_node(l); r; r = rules_next_node(r))
+		fprintf(f, "Hits/rule: %3u %*lu %s\n", r->num + 1,
+			hits_width,
+			rule_hits_snapshot(r, reset),
+			r->text ? r->text : "");
+}
+
+/*
+ * rules_hits_report - write per-rule hit counters in rule order.
+ * @f: output stream.
+ * @l: active rule list to report.
+ *
+ * Returns nothing.
+ */
+void rules_hits_report(FILE *f, const llist *l)
+{
+	rules_hits_report_reset(f, l, 0);
+}
+
 
 void rules_unsupport_audit(const llist *l)
 {
@@ -1581,75 +1742,6 @@ void rules_unsupport_audit(const llist *l)
 #endif
 }
 
-// Function iterates over rules and theirs subjects and objects
-// and it is setting direct pointer to set instead of
-// set index.
-// Rules are created with set index because internal set
-// array structure can be reallocated when it grows.
-// We can safely call this function once right  after
-// rules.conf was processed.
-void rules_regen_sets(llist *l)
-{
-	lnode *nextnode;
-	lnode *current = l->head;
-
-	while (current) {
-		unsigned int i;
-
-		nextnode=current->next;
-		i = 0;
-		while (i < current->s_count) {
-			int type = current->s[i].type;
-
-			if (type == ALL_SUBJ
-			    || type == SUBJ_TRUST
-			    || type == PATTERN) {
-				i++;
-				continue;
-			}
-
-			size_t index = current->s[i].gr_index;
-			attr_sets_entry_t * set = get_attr_set(index);
-
-			if (!set) {
-				i++;
-				continue;
-			}
-
-			current->s[i].set = set;
-
-			i++;
-		}
-
-		i = 0;
-		while (i < current->o_count) {
-			int type = current->o[i].type;
-
-			if (type == ALL_OBJ
-			    || type == OBJ_TRUST) {
-				i++;
-				continue;
-			}
-
-			size_t index = current->o[i].gr_index;
-			attr_sets_entry_t * set = get_attr_set(index);
-
-			if (!set) {
-				i++;
-				continue;
-			}
-
-			current->o[i].set = set;
-
-
-			i++;
-		}
-
-		current=nextnode;
-	}
-}
-
-
 void rules_clear(llist *l)
 {
 	lnode *nextnode;
@@ -1657,14 +1749,17 @@ void rules_clear(llist *l)
 
 	while (current) {
 		nextnode=current->next;
+		free(current->text);
 		free(current);
 		current=nextnode;
 	}
 	l->head = NULL;
 	l->cur = NULL;
 	l->cnt = 0;
+	attr_sets_destroy(l->sets);
+	l->sets = NULL;
 
-	proc_status_mask = 0;
+	l->proc_status_mask = 0;
 }
 
 /*
@@ -1674,8 +1769,10 @@ void rules_clear(llist *l)
  * rule set. The mask guides process attribute collection so we only read
  * /proc/<pid>/status once for all requested fields.
  */
-unsigned int rules_get_proc_status_mask(void)
+unsigned int rules_get_proc_status_mask(const llist *l)
 {
-       return proc_status_mask;
-}
+	if (!l)
+		return 0;
 
+	return l->proc_status_mask;
+}

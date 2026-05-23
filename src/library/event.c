@@ -31,11 +31,14 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <time.h>
 #include <errno.h>
 
+#include "attr-lookup-metrics.h"
 #include "event.h"
 #include "database.h"
+#include "decision-timing.h"
 #include "file.h"
 #include "lru.h"
 #include "message.h"
@@ -46,12 +49,143 @@
 #define ALL_EVENTS (FAN_ALL_EVENTS|FAN_OPEN_PERM|FAN_ACCESS_PERM| \
 	FAN_OPEN_EXEC_PERM)
 
+/*
+ * A normal exec/open pattern should complete quickly. Keep this below the
+ * daemon deadman window so one stuck BUILDING slot cannot park permission
+ * events indefinitely. The stale timeout is 10 seconds, expressed in
+ * milliseconds so the intended window is easy to read.
+ */
+#define SUBJECT_BUILDING_STALE_MS 10000ULL
+#define NSEC_PER_MSEC 1000000ULL
+#define SUBJECT_BUILDING_STALE_NS \
+	(SUBJECT_BUILDING_STALE_MS * NSEC_PER_MSEC)
+#define SUBJECT_BUILDING_LOG_INTERVAL 60
+
 static Queue *subj_cache = NULL;
 static Queue *obj_cache = NULL;
 static bool obj_cache_warned = false;
 static unsigned int early_subj_cache_evictions = 0;
+static unsigned int building_tracer_evictions = 0;
+static unsigned int building_stale_evictions = 0;
+static struct message_rate_limit building_tracer_log =
+	MESSAGE_RATE_LIMIT_INIT(SUBJECT_BUILDING_LOG_INTERVAL);
+static struct message_rate_limit building_stale_log =
+	MESSAGE_RATE_LIMIT_INIT(SUBJECT_BUILDING_LOG_INTERVAL);
 
 atomic_bool needs_flush = false;
+
+enum building_evict_reason {
+	BUILDING_EVICT_TRACER,
+	BUILDING_EVICT_STALE,
+};
+
+struct building_evict_context {
+	pid_t pid;
+	unsigned int slot;
+	state_t state;
+	const char *path1;
+	uint64_t age_ns;
+	unsigned int event_count;
+};
+
+/*
+ * event_now_ns - read monotonic time for BUILDING age checks.
+ *
+ * Returns monotonic nanoseconds, or zero if the clock cannot be read.
+ */
+static uint64_t event_now_ns(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts))
+		return 0;
+
+	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+/*
+ * subject_building_age_ns - calculate the age of a BUILDING subject.
+ * @info: cached process state to inspect.
+ *
+ * Returns the elapsed BUILDING age in nanoseconds, or zero when no start
+ * time is available.
+ */
+static uint64_t subject_building_age_ns(const struct proc_info *info)
+{
+	uint64_t now;
+
+	if (info == NULL || info->building_started_ns == 0)
+		return 0;
+
+	now = event_now_ns();
+	if (now <= info->building_started_ns)
+		return 0;
+
+	return now - info->building_started_ns;
+}
+
+/*
+ * subject_mark_building_event - record one event seen while BUILDING.
+ * @info: cached process state to update.
+ *
+ * Returns nothing.
+ */
+static void subject_mark_building_event(struct proc_info *info)
+{
+	if (info == NULL || info->state >= STATE_FULL)
+		return;
+
+	if (info->building_started_ns == 0)
+		info->building_started_ns = event_now_ns();
+	if (info->building_event_count != UINT_MAX)
+		info->building_event_count++;
+}
+
+/*
+ * building_evict_reason_name - return display text for an eviction reason.
+ * @reason: reason being reported.
+ *
+ * Returns a stable string for logs and reports.
+ */
+static const char *building_evict_reason_name(
+		enum building_evict_reason reason)
+{
+	if (reason == BUILDING_EVICT_TRACER)
+		return "tracer";
+
+	return "stale";
+}
+
+/*
+ * record_building_evict - count and log a traced or stale BUILDING eviction.
+ * @reason: reason the cache occupant is being evicted.
+ * @ctx: immutable details for the diagnostic message.
+ *
+ * Returns nothing.
+ */
+static void record_building_evict(enum building_evict_reason reason,
+		const struct building_evict_context *ctx)
+{
+	struct message_rate_limit *log_limit;
+
+	if (reason == BUILDING_EVICT_TRACER) {
+		building_tracer_evictions++;
+		log_limit = &building_tracer_log;
+	} else {
+		building_stale_evictions++;
+		log_limit = &building_stale_log;
+	}
+
+	if (ctx == NULL || !message_rate_limit_allow(log_limit, time(NULL)))
+		return;
+
+	msg(LOG_WARNING,
+	    "BUILDING subject cache eviction: reason=%s pid=%d slot=%u "
+	    "state=%d path1=%s age_ns=%llu events=%u",
+	    building_evict_reason_name(reason), ctx->pid, ctx->slot,
+	    ctx->state, ctx->path1 ? ctx->path1 : "?",
+	    (unsigned long long)ctx->age_ns, ctx->event_count);
+}
 
 /*
  * subject_evict_warn - warn when a subject is evicted before fully built
@@ -231,6 +365,8 @@ void destroy_event_system(void)
 		  "object cache eviction ratios high: increase obj_cache_size");
 	destroy_lru(subj_cache);
 	destroy_lru(obj_cache);
+	subj_cache = NULL;
+	obj_cache = NULL;
 }
 
 static inline void reset_subject_attributes(s_array *s)
@@ -241,20 +377,212 @@ static inline void reset_subject_attributes(s_array *s)
 	subject_reset(s, SUBJ_TRUST);
 }
 
+/*
+ * event_subject_slot - compute the subject cache slot for a pid.
+ * @pid: process id from fanotify metadata.
+ *
+ * Returns the hash slot used by new_event() for the subject cache. Deferral
+ * must use this helper so it observes the same collision domain as the cache.
+ */
+unsigned int event_subject_slot(pid_t pid)
+{
+	return compute_subject_key(subj_cache, pid);
+}
+
+/*
+ * subject_slot_info - return cached process state for one subject slot.
+ * @slot: subject cache slot to inspect.
+ *
+ * Returns the cached process metadata, or NULL when the slot is empty.
+ */
+static struct proc_info *subject_slot_info(unsigned int slot)
+{
+	QNode *q_node = lru_peek_slot(subj_cache, slot);
+	s_array *s;
+
+	if (q_node == NULL || q_node->item == NULL)
+		return NULL;
+
+	s = (s_array *)q_node->item;
+	return s->info;
+}
+
+/*
+ * subject_slot_state - return the cached subject state for one slot.
+ * @slot: subject cache slot to inspect.
+ * @pid: optional destination for the cached pid.
+ *
+ * Returns STATE_FULL when the slot is empty or has no process metadata. That
+ * lets callers treat incomplete cache entries only as blocking when the cache
+ * has a real subject whose startup pattern state is still before STATE_FULL.
+ */
+static state_t subject_slot_state(unsigned int slot, pid_t *pid)
+{
+	struct proc_info *info = subject_slot_info(slot);
+
+	if (info == NULL)
+		return STATE_FULL;
+
+	if (pid)
+		*pid = info->pid;
+	return info->state;
+}
+
+/*
+ * subject_building_is_traced - test if a BUILDING subject has a tracer.
+ * @info: cached process state for the subject cache occupant.
+ *
+ * Returns 1 when /proc reports a nonzero TracerPid, 0 otherwise.
+ */
+static int subject_building_is_traced(const struct proc_info *info)
+{
+	struct proc_status_info status = {
+		.ppid = -1,
+		.tracer_state = PROC_TRACER_UNKNOWN,
+		.uid = NULL,
+		.groups = NULL,
+		.comm = NULL
+	};
+
+	if (info == NULL)
+		return 0;
+
+	if (read_proc_status(info->pid, PROC_STAT_TRACER, &status) != 0)
+		return 0;
+
+	return status.tracer_state == PROC_TRACER_TRACED;
+}
+
+/*
+ * subject_building_is_stale - test if BUILDING metadata is stuck or obsolete.
+ * @info: cached process state for the subject cache occupant.
+ *
+ * Returns 1 when the process disappeared, the PID was reused, or the subject
+ * has stayed BUILDING longer than the bounded stale window.
+ */
+static int subject_building_is_stale(const struct proc_info *info)
+{
+	struct proc_info *current;
+	int stale;
+
+	if (info == NULL)
+		return 0;
+
+	current = stat_proc_entry(info->pid);
+	if (current == NULL)
+		return 1;
+
+	stale = compare_proc_infos(current, info);
+	clear_proc_info(current);
+	free(current);
+	if (stale)
+		return 1;
+
+	return subject_building_age_ns(info) >= SUBJECT_BUILDING_STALE_NS;
+}
+
+/*
+ * evict_building_subject - remove a traced or stale BUILDING occupant.
+ * @slot: subject cache slot to evict.
+ * @info: cached process state expected to occupy @slot.
+ * @reason: eviction reason to count and log.
+ *
+ * Returns nothing.
+ */
+static void evict_building_subject(unsigned int slot, struct proc_info *info,
+		enum building_evict_reason reason)
+{
+	struct building_evict_context ctx;
+	QNode *q_node;
+	s_array *s;
+
+	if (info == NULL)
+		return;
+
+	q_node = check_lru_cache(subj_cache, slot);
+	if (q_node == NULL || q_node->item == NULL)
+		return;
+
+	s = (s_array *)q_node->item;
+	if (s->info != info)
+		return;
+
+	ctx.pid = info->pid;
+	ctx.slot = slot;
+	ctx.state = info->state;
+	ctx.path1 = info->path1;
+	ctx.age_ns = subject_building_age_ns(info);
+	ctx.event_count = info->building_event_count;
+	record_building_evict(reason, &ctx);
+	lru_record_collision(subj_cache);
+	lru_evict(subj_cache, slot);
+}
+
+/*
+ * event_subject_slot_is_blocked - test whether an incoming event must wait.
+ * @slot: subject cache slot for the incoming event.
+ * @pid: incoming event pid.
+ *
+ * A different pid in a pre-STATE_FULL slot is still building pattern state and
+ * would be prematurely evicted by new_event(). Same-pid events are allowed to
+ * proceed because they may be the event that advances the subject state.
+ * Deferring same-pid events would park the work needed to move the subject out
+ * of its building state and could deadlock the slot.
+ *
+ * Returns 1 when the incoming event should be deferred, 0 otherwise.
+ */
+int event_subject_slot_is_blocked(unsigned int slot, pid_t pid)
+{
+	struct proc_info *info = subject_slot_info(slot);
+
+	if (info == NULL)
+		return 0;
+
+	if (info->pid == pid || info->state >= STATE_FULL)
+		return 0;
+
+	if (subject_building_is_traced(info)) {
+		evict_building_subject(slot, info, BUILDING_EVICT_TRACER);
+		return 0;
+	}
+	if (subject_building_is_stale(info)) {
+		evict_building_subject(slot, info, BUILDING_EVICT_STALE);
+		return 0;
+	}
+
+	return 1;
+}
+
+/*
+ * event_subject_slot_is_unblocked - test whether a slot can release defers.
+ * @slot: subject cache slot to inspect.
+ *
+ * Returns 1 when the slot is empty or its current subject has reached
+ * STATE_FULL or a later terminal pattern state.
+ */
+int event_subject_slot_is_unblocked(unsigned int slot)
+{
+	return subject_slot_state(slot, NULL) >= STATE_FULL;
+}
+
 // Return 0 on success and 1 on error
 int new_event(const struct fanotify_event_metadata *m, event_t *e)
 {
 	subject_attr_t subj;
 	QNode *q_node;
-	unsigned int key, rc, evict = 1, skip_path = 0;
+	unsigned int key, subject_key, rc, evict = 1, skip_path = 0;
 	s_array *s;
 	o_array *o;
 	struct proc_info *pinfo;
 	struct file_info *finfo;
+	struct decision_timing_span timing;
 
 	if (atomic_exchange_explicit(&needs_flush, false,
 				     memory_order_acq_rel)) {
+		decision_timing_stage_begin(
+			DECISION_TIMING_STAGE_CACHE_FLUSH, &timing);
 		flush_cache();
+		decision_timing_stage_end(&timing);
 	}
 
 	// Transfer things from fanotify structs to ours
@@ -264,11 +592,15 @@ int new_event(const struct fanotify_event_metadata *m, event_t *e)
 	e->num = 0;
 
 	key = compute_subject_key(subj_cache, m->pid);
+	subject_key = key;
 	q_node = check_lru_cache(subj_cache, key);
 	s = (s_array *)q_node->item;
 
 	// get proc fingerprint
+	decision_timing_stage_begin(
+		DECISION_TIMING_STAGE_PROC_FINGERPRINT, &timing);
 	pinfo = stat_proc_entry(m->pid);
+	decision_timing_stage_end(&timing);
 	if (pinfo == NULL)
 		return 1;
 
@@ -296,6 +628,8 @@ int new_event(const struct fanotify_event_metadata *m, event_t *e)
 		}
 
 		// If not same proc or we detect execution, evict
+		if (rc)
+			lru_record_collision(subj_cache);
 		evict = rc || e->type & FAN_OPEN_EXEC_PERM;
 
 		// We need to reset everything now that execve has finished
@@ -354,10 +688,25 @@ int new_event(const struct fanotify_event_metadata *m, event_t *e)
 	if (evict) {
 		// If empty, setup the subject with what we currently have
 		e->s = malloc(sizeof(s_array));
-		subject_create(e->s);
+		if (e->s == NULL || subject_create(e->s)) {
+			free(e->s);
+			e->s = NULL;
+			clear_proc_info(pinfo);
+			free(pinfo);
+			lru_evict(subj_cache, key);
+			return 1;
+		}
 		subj.type = PID;
 		subj.pid = e->pid;
-		subject_add(e->s, &subj);
+		if (subject_add(e->s, &subj)) {
+			subject_clear(e->s);
+			free(e->s);
+			e->s = NULL;
+			clear_proc_info(pinfo);
+			free(pinfo);
+			lru_evict(subj_cache, key);
+			return 1;
+		}
 
 		// give custody of the list to the cache
 		q_node->item = e->s;
@@ -377,7 +726,10 @@ int new_event(const struct fanotify_event_metadata *m, event_t *e)
 	// Init the object
 	// get file fingerprint
 	rc = 1;
+	decision_timing_stage_begin(DECISION_TIMING_STAGE_FD_STAT,
+				    &timing);
 	finfo = stat_file_entry(m->fd);
+	decision_timing_stage_end(&timing);
 	if (finfo == NULL) {
 		/* On stat_file_entry failure, evict the subject to avoid
 		 * leaving an incomplete subject cached, which could
@@ -399,6 +751,7 @@ int new_event(const struct fanotify_event_metadata *m, event_t *e)
 	if (o) {
 		rc = compare_file_infos(finfo, o->info);
 		if (rc) {
+			lru_record_collision(obj_cache);
 			lru_evict(obj_cache, key);
 			q_node = check_lru_cache(obj_cache, key);
 			o = (o_array *)q_node->item;
@@ -408,7 +761,17 @@ int new_event(const struct fanotify_event_metadata *m, event_t *e)
 	if (rc) {
 		// If empty, setup the object with what we currently have
 		e->o = malloc(sizeof(o_array));
-		object_create(e->o);
+		if (e->o == NULL || object_create(e->o)) {
+			free(e->o);
+			e->o = NULL;
+			free(finfo);
+			lru_evict(obj_cache, key);
+			if (evict) {
+				lru_evict(subj_cache, subject_key);
+				e->s = NULL;
+			}
+			return 1;
+		}
 
 		// give custody of the list to the cache
 		q_node->item = e->o;
@@ -444,6 +807,7 @@ int new_event(const struct fanotify_event_metadata *m, event_t *e)
 			}
 		}
 	}
+	subject_mark_building_event(pinfo);
 	return 0;
 }
 
@@ -461,7 +825,7 @@ int new_event(const struct fanotify_event_metadata *m, event_t *e)
  */
 subject_attr_t *fetch_proc_status(event_t *e, subject_type_t t)
 {
-	unsigned int mask = rules_get_proc_status_mask();
+	unsigned int mask = policy_get_rules_proc_status_mask();
 	mask |= policy_get_syslog_proc_status_mask();
 	struct proc_status_info info = {
 		.ppid = -1,
@@ -469,9 +833,15 @@ subject_attr_t *fetch_proc_status(event_t *e, subject_type_t t)
 		.groups = NULL,
 		.comm = NULL
 	};
+	struct decision_timing_span timing;
 
-	if (read_proc_status(e->pid, mask, &info) != 0)
+	decision_timing_stage_begin(
+		DECISION_TIMING_STAGE_PROC_STATUS_EXE_LOOKUP, &timing);
+	if (read_proc_status(e->pid, mask, &info) != 0) {
+		decision_timing_stage_end(&timing);
 		return NULL;
+	}
+	decision_timing_stage_end(&timing);
 
 	// Cache everything - sets and comm are malloc'ed. Transfer ownership.
 	// Not checking return of subject_add. Caller needs to check for NULL.
@@ -522,7 +892,9 @@ subject_attr_t *get_subj_attr(event_t *e, subject_type_t t)
 	subject_attr_t subj;
 	subject_attr_t *sn;
 	s_array *s = e->s;
+	struct decision_timing_span timing;
 
+	attr_lookup_metrics_count_subject_request(t);
 	sn = subject_access(s, t);
 	if (sn)
 		return sn;
@@ -532,12 +904,18 @@ subject_attr_t *get_subj_attr(event_t *e, subject_type_t t)
 	subj.str = NULL;
 	switch (t) {
 		case AUID:
+			attr_lookup_metrics_count_subject_lookup(t);
+			decision_timing_stage_begin(
+				DECISION_TIMING_STAGE_PROC_STATUS_EXE_LOOKUP,
+				&timing);
 			subj.uval = get_program_auid_from_pid(e->pid);
+			decision_timing_stage_end(&timing);
 			break;
 		case PPID:
 		case UID:
 		case GID:
 		case COMM:
+			attr_lookup_metrics_count_subject_lookup(t);
 			/*
 			 * UID/GID credentials may differ between the real,
 			 * effective, saved, and filesystem slots.  Cache all
@@ -547,10 +925,16 @@ subject_attr_t *get_subj_attr(event_t *e, subject_type_t t)
 			return fetch_proc_status(e, t);
 			break;
 		case SESSIONID:
+			attr_lookup_metrics_count_subject_lookup(t);
+			decision_timing_stage_begin(
+				DECISION_TIMING_STAGE_PROC_STATUS_EXE_LOOKUP,
+				&timing);
 			subj.uval = (unsigned int)
 					get_program_sessionid_from_pid(e->pid);
+			decision_timing_stage_end(&timing);
 			break;
 		case PID:
+			attr_lookup_metrics_count_subject_lookup(t);
 			subj.pid = e->pid;
 			break;
 		// If these 2 ever get separated, update subject_add
@@ -559,10 +943,18 @@ subject_attr_t *get_subj_attr(event_t *e, subject_type_t t)
 		case EXE_DIR: {
 			char buf[PATH_MAX+1], *ptr;
 
+			attr_lookup_metrics_count_subject_lookup(t);
 			errno = 0;
+			decision_timing_stage_begin(
+				DECISION_TIMING_STAGE_PROC_STATUS_EXE_LOOKUP,
+				&timing);
 			ptr = get_program_from_pid(e->pid, sizeof(buf), buf);
+			decision_timing_stage_end(&timing);
 			if (errno == ENOENT) {
-				/* kworkers have no exe entry, use comm */
+				/* kworkers have no exe entry
+				 * readlink("/proc/4/exe", 0x55624a28d410, 64) = -1 ENOENT (No such file or directory)
+				 * use comm
+				 */
 				sn = subject_access(s, COMM);
 				if (!sn)
 					sn = fetch_proc_status(e, COMM);
@@ -578,7 +970,13 @@ subject_attr_t *get_subj_attr(event_t *e, subject_type_t t)
 		break;
 		case EXE_TYPE: {
 			char buf[128], *ptr;
+
+			attr_lookup_metrics_count_subject_lookup(t);
+			decision_timing_stage_begin(
+				DECISION_TIMING_STAGE_PROC_STATUS_EXE_LOOKUP,
+				&timing);
 			ptr = get_type_from_pid(e->pid, sizeof(buf), buf);
+			decision_timing_stage_end(&timing);
 			if (ptr)
 				subj.str = strdup(buf);
 			else
@@ -586,8 +984,10 @@ subject_attr_t *get_subj_attr(event_t *e, subject_type_t t)
 			}
 			break;
 		case SUBJ_TRUST: {
-			subject_attr_t *exe = get_subj_attr(e, EXE);
+			subject_attr_t *exe;
 
+			attr_lookup_metrics_count_subject_lookup(t);
+			exe = get_subj_attr(e, EXE);
 			subj.uval = 0;
 			if (exe) {
 				if (exe->str) {
@@ -631,7 +1031,9 @@ object_attr_t *get_obj_attr(event_t *e, object_type_t t)
 	object_attr_t obj;
 	object_attr_t *on;
 	o_array *o = e->o;
+	struct decision_timing_span timing;
 
+	attr_lookup_metrics_count_object_request(t);
 	on = object_access(o, t);
 	if (on)
 		return on;
@@ -643,13 +1045,18 @@ object_attr_t *get_obj_attr(event_t *e, object_type_t t)
 	switch (t) {
 		case PATH:
 		case ODIR:
+			attr_lookup_metrics_count_object_lookup(t);
 			// Try to avoid looking up the path if we have it
 			on = object_find_file(o);
 			if (on)
 				obj.o = strdup(on->o);
 			else {
+				decision_timing_stage_begin(
+					DECISION_TIMING_STAGE_FD_PATH_RESOLUTION,
+					&timing);
 				ptr = get_file_from_fd(e->fd, e->pid,
 							sizeof(buf), buf);
+				decision_timing_stage_end(&timing);
 				if (ptr)
 					obj.o = strdup(buf);
 				else
@@ -657,6 +1064,7 @@ object_attr_t *get_obj_attr(event_t *e, object_type_t t)
 			}
 			break;
 		case DEVICE:
+			attr_lookup_metrics_count_object_lookup(t);
 			ptr = get_device_from_stat(o->info->device,
 					sizeof(buf), buf);
 			if (ptr)
@@ -665,10 +1073,20 @@ object_attr_t *get_obj_attr(event_t *e, object_type_t t)
 				obj.o = strdup("?");
 			break;
 		case FTYPE: {
-			object_attr_t *path =  get_obj_attr(e, PATH);
+			object_attr_t *path;
+
+			attr_lookup_metrics_count_object_lookup(t);
+			path =  get_obj_attr(e, PATH);
+			// Attribute MIME lookup to the active logical driver
+			// so rule and response/debug costs stay separate in
+			// timing reports.
+			decision_timing_mime_stage_begin(
+				DECISION_TIMING_MIME_TOTAL,
+				&timing);
 			ptr = get_file_type_from_fd(e->fd, o->info,
 							path ? path->o : "?",
 							sizeof(buf), buf);
+			decision_timing_stage_end(&timing);
 			if (ptr)
 				obj.o = strdup(buf);
 			else
@@ -678,6 +1096,7 @@ object_attr_t *get_obj_attr(event_t *e, object_type_t t)
 		case FILE_HASH: {
 			file_hash_alg_t alg = FILE_HASH_ALG_SHA256;
 
+			attr_lookup_metrics_count_object_lookup(t);
 			if (o->info) {
 				if (o->info->digest_alg != FILE_HASH_ALG_NONE)
 					alg = o->info->digest_alg;
@@ -700,8 +1119,10 @@ object_attr_t *get_obj_attr(event_t *e, object_type_t t)
 		}
 		break;
 		case OBJ_TRUST: {
-			object_attr_t *path =  get_obj_attr(e, PATH);
+			object_attr_t *path;
 
+			attr_lookup_metrics_count_object_lookup(t);
+			path =  get_obj_attr(e, PATH);
 			if (path && path->o) {
 				int res = check_trust_database(path->o,
 							       o->info, e->fd);
@@ -714,7 +1135,6 @@ object_attr_t *get_obj_attr(event_t *e, object_type_t t)
 			}
 			}
 			break;
-		case FMODE:
 		default:
 			obj.o = NULL;
 			return NULL;
@@ -729,21 +1149,68 @@ object_attr_t *get_obj_attr(event_t *e, object_type_t t)
 	return NULL;
 }
 
-static void print_queue_stats(FILE *f, const Queue *q)
+static void print_queue_stats(FILE *f, const struct lru_metrics *metrics)
 {
-	fprintf(f, "%s cache size: %u\n", q->name, q->total);
-	fprintf(f, "%s slots in use: %u (%u%%)\n", q->name, q->count,
-				q->total ? (100*q->count)/q->total : 0);
-	fprintf(f, "%s hits: %lu\n", q->name, q->hits);
-	fprintf(f, "%s misses: %lu\n", q->name, q->misses);
-	fprintf(f, "%s evictions: %lu (%lu%%)\n", q->name, q->evictions,
-				q->hits ? (100*q->evictions)/q->hits : 0);
+	fprintf(f, "%s cache size: %u\n", metrics->name, metrics->total);
+	fprintf(f, "%s slots in use: %u (%u%%)\n", metrics->name,
+		metrics->count,
+		metrics->total ? (100*metrics->count)/metrics->total : 0);
+	fprintf(f, "%s hits: %lu\n", metrics->name, metrics->hits);
+	fprintf(f, "%s misses: %lu\n", metrics->name, metrics->misses);
+	fprintf(f, "%s collisions: %lu\n", metrics->name,
+		metrics->collisions);
+	fprintf(f, "%s evictions: %lu (%lu%%)\n", metrics->name,
+		metrics->evictions,
+		metrics->hits ? (100*metrics->evictions)/metrics->hits : 0);
+}
+
+/*
+ * print_cache_config - write cache capacity from a metrics snapshot.
+ * @f: report stream.
+ * @metrics: cache metrics snapshot.
+ * Returns nothing.
+ */
+static void print_cache_config(FILE *f, const struct lru_metrics *metrics)
+{
+	fprintf(f, "%s cache size: %u\n", metrics->name, metrics->total);
+}
+
+/*
+ * print_cache_utilization - write current cache occupancy.
+ * @f: report stream.
+ * @metrics: cache metrics snapshot.
+ * Returns nothing.
+ */
+static void print_cache_utilization(FILE *f,
+		const struct lru_metrics *metrics)
+{
+	fprintf(f, "%s slots in use: %u (%u%%)\n", metrics->name,
+		metrics->count,
+		metrics->total ? (100*metrics->count)/metrics->total : 0);
+}
+
+/*
+ * print_cache_metrics - write resettable cache effectiveness counters.
+ * @f: report stream.
+ * @metrics: cache metrics snapshot.
+ * Returns nothing.
+ */
+static void print_cache_metrics(FILE *f, const struct lru_metrics *metrics)
+{
+	fprintf(f, "%s hits: %lu\n", metrics->name, metrics->hits);
+	fprintf(f, "%s misses: %lu\n", metrics->name, metrics->misses);
+	fprintf(f, "%s collisions: %lu\n", metrics->name,
+		metrics->collisions);
+	fprintf(f, "%s evictions: %lu (%lu%%)\n", metrics->name,
+		metrics->evictions,
+		metrics->hits ? (100*metrics->evictions)/metrics->hits : 0);
 }
 
 void run_usage_report(const conf_t *config, FILE *f)
 {
 	time_t t;
 	QNode *q_node;
+	struct lru_metrics metrics;
 
 	if (f == NULL)
 		return;
@@ -786,7 +1253,8 @@ void run_usage_report(const conf_t *config, FILE *f)
 
 		fprintf(f, "\n---\n\n");
 	}
-	print_queue_stats(f, obj_cache);
+	lru_metrics_snapshot(obj_cache, &metrics, 0);
+	print_queue_stats(f, &metrics);
 	fprintf(f, "\n\n");
 
 	if (config->detailed_report) {
@@ -838,15 +1306,116 @@ void run_usage_report(const conf_t *config, FILE *f)
 		}
 		fprintf(f, "\n---\n\n");
 	}
-	print_queue_stats(f, subj_cache);
+	lru_metrics_snapshot(subj_cache, &metrics, 0);
+	print_queue_stats(f, &metrics);
 	fprintf(f, "\n");
 }
 
 void do_cache_reports(FILE *f)
 {
-	print_queue_stats(f, subj_cache);
-	fprintf(f, "Early subject cache evictions: %u\n",
-		early_subj_cache_evictions);
-	print_queue_stats(f, obj_cache);
+	do_cache_reports_reset(f, 0);
 }
 
+/*
+ * do_cache_config_report - write cache capacities sized at startup.
+ * @f: report stream.
+ * Returns nothing.
+ */
+void do_cache_config_report(FILE *f)
+{
+	struct lru_metrics metrics;
+
+	if (f == NULL)
+		return;
+
+	lru_metrics_snapshot(subj_cache, &metrics, 0);
+	print_cache_config(f, &metrics);
+	lru_metrics_snapshot(obj_cache, &metrics, 0);
+	print_cache_config(f, &metrics);
+}
+
+/*
+ * do_cache_utilization_report - write current cache slot utilization.
+ * @f: report stream.
+ * Returns nothing.
+ */
+void do_cache_utilization_report(FILE *f)
+{
+	struct lru_metrics metrics;
+
+	if (f == NULL)
+		return;
+
+	lru_metrics_snapshot(subj_cache, &metrics, 0);
+	print_cache_utilization(f, &metrics);
+	lru_metrics_snapshot(obj_cache, &metrics, 0);
+	print_cache_utilization(f, &metrics);
+}
+
+/*
+ * do_cache_health_report - write cache counters that warrant investigation.
+ * @f: report stream.
+ * Returns nothing.
+ */
+void do_cache_health_report(FILE *f)
+{
+	if (f == NULL)
+		return;
+
+	fprintf(f, "Early subject cache evictions: %u\n",
+		early_subj_cache_evictions);
+	fprintf(f, "Subject BUILDING tracer evictions: %u\n",
+		building_tracer_evictions);
+	fprintf(f, "Subject BUILDING stale evictions: %u\n",
+		building_stale_evictions);
+}
+
+/*
+ * do_cache_metrics_report_reset - write cache effectiveness counters.
+ * @f: report stream.
+ * @reset: non-zero resets counters after snapshotting them.
+ * Returns nothing.
+ */
+void do_cache_metrics_report_reset(FILE *f, int reset)
+{
+	struct lru_metrics metrics;
+	unsigned int early_evictions = early_subj_cache_evictions;
+	unsigned int tracer_evictions = building_tracer_evictions;
+	unsigned int stale_evictions = building_stale_evictions;
+
+	if (f == NULL)
+		return;
+
+	if (reset) {
+		early_subj_cache_evictions = 0;
+		building_tracer_evictions = 0;
+		building_stale_evictions = 0;
+	}
+
+	fprintf(f, "\nSubject cache effectiveness:\n");
+	lru_metrics_snapshot(subj_cache, &metrics, reset);
+	print_cache_metrics(f, &metrics);
+	fprintf(f, "Early subject cache evictions: %u\n", early_evictions);
+	fprintf(f, "Subject BUILDING tracer evictions: %u\n",
+		tracer_evictions);
+	fprintf(f, "Subject BUILDING stale evictions: %u\n",
+		stale_evictions);
+
+	fprintf(f, "\nObject cache effectiveness:\n");
+	lru_metrics_snapshot(obj_cache, &metrics, reset);
+	print_cache_metrics(f, &metrics);
+}
+
+/*
+ * do_cache_reports_reset - write cache metrics and optionally reset counters.
+ * @f: output stream.
+ * @reset: non-zero resets interval counters after copying them.
+ *
+ * Cache sizes and occupancy are state values and are never reset.
+ */
+void do_cache_reports_reset(FILE *f, int reset)
+{
+	do_cache_config_report(f);
+	do_cache_utilization_report(f);
+	do_cache_metrics_report_reset(f, reset);
+}

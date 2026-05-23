@@ -39,7 +39,6 @@ static const nv_t table[] = {
 {	FTYPE,		"ftype" },
 {	OBJ_TRUST,	"trust"},
 {	FILE_HASH,	"filehash" },
-{	FMODE,		"mode" },
 };
 
 #define MAX_OBJECTS (sizeof(table)/sizeof(table[0]))
@@ -48,16 +47,17 @@ int obj_name_to_val(const char *name)
 {
 	static bool warned;
 
-	/* Announce deprecation once per start while keeping the alias usable. */
-	if (!warned) {
-		msg(LOG_NOTICE,
-		    "SHA256HASH object name is deprecated; use FILE_HASH instead");
-		warned = true;
-	}
-
 	// Accept the legacy name for compatibility with older rule sets.
-	if (strcmp(name, "sha256hash") == 0)
+	if (strcmp(name, "sha256hash") == 0) {
+		/* Announce deprecation once per start while keeping the alias usable. */
+		if (!warned) {
+			msg(LOG_NOTICE,
+			    "sha256hash object name is deprecated; use filehash instead");
+			warned = true;
+		}
+
 		return FILE_HASH;
+	}
 
 	unsigned int i = 0;
 	while (i < MAX_OBJECTS) {
