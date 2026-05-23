@@ -43,6 +43,8 @@
 #include <ctype.h>	/* isspace() */
 
 #include "database.h"
+#include "decision-timing.h"
+#include "failure-action.h"
 #include "message.h"
 #include "file.h"
 #include "fd-fgets.h"
@@ -69,6 +71,8 @@ static int dbi_init = 0;
 static unsigned MDB_maxkeysize;
 static const char *data_dir = DB_DIR;
 static const char *db = DB_NAME;
+static int update_lock_inited;
+static int rule_lock_inited;
 static int lib_symlink=0, lib64_symlink=0, bin_symlink=0, sbin_symlink=0;
 static struct pollfd ffd[1] =  { {0, 0, 0} };
 static integrity_t integrity;
@@ -85,6 +89,8 @@ static pthread_t update_thread;
 static int update_thread_created;
 static pthread_mutex_t update_lock;
 static pthread_mutex_t rule_lock;
+static MDB_txn *lt_txn = NULL;
+static MDB_cursor *lt_cursor = NULL;
 
 /*
  * lmdb_record - Parsed representation of a single LMDB value payload.
@@ -105,7 +111,8 @@ struct lmdb_record {
 // Local functions
 static void *update_thread_main(void *arg);
 static int update_database(conf_t *config);
-static int write_db(const char *idx, const char *data) __wur;
+static int write_db(const char *idx, size_t idx_len, const char *data)
+	__attr_access ((__read_only__, 1, 2))  __wur;
 
 // External variables
 extern atomic_bool stop;
@@ -145,7 +152,7 @@ int preconstruct_fifo(const conf_t *config)
 	int rc;
 	char err_buff[BUFFER_SIZE];
 
-	/* Ensure that the RUN_DIR exists */
+	/* Keep RUN_DIR mode/owner aligned with daemon IPC expectations. */
 	if (mkdir(RUN_DIR, 0770) && errno != EEXIST) {
 		msg(LOG_ERR, "Failed to create a directory %s (%s)", RUN_DIR,
 		    strerror_r(errno, err_buff, BUFFER_SIZE));
@@ -197,6 +204,26 @@ int preconstruct_fifo(const conf_t *config)
 	return 0;
 }
 
+/*
+ * database_set_location - Override LMDB environment directory and DB name.
+ * @dir: Directory containing LMDB files. When NULL, use default DB_DIR.
+ * @name: Logical LMDB database name. When NULL, use default DB_NAME.
+ *
+ * Returns 0 when values were accepted, or 1 when either argument is empty.
+ */
+int database_set_location(const char *dir, const char *name)
+{
+	if (dir && dir[0] == '\0')
+		return 1;
+	if (name && name[0] == '\0')
+		return 1;
+
+	data_dir = dir ? dir : DB_DIR;
+	db = name ? name : DB_NAME;
+
+	return 0;
+}
+
 unsigned get_default_db_max_size(void)
 {
 	return DEFAULT_DB_MAX_SIZE_MB; /* 100 MiB baseline */
@@ -215,9 +242,12 @@ static int autosize_database(conf_t *config)
 	MDB_dbi		 dbi_tmp;
 	int		 changed = 0;
 
-	/* Open the existing env read‑only so stats reflect current use */
+	/* Open the existing env read-only without taking the shared LMDB
+	 * lockfile mutexes. autosize_database() only needs a point-in-time view
+	 * of the map, so MDB_NOLOCK avoids disturbing the live environment
+	 * during reloads. */
 	if (mdb_env_create(&tmp_env) || mdb_env_set_maxdbs(tmp_env, 2) ||
-				mdb_env_open(tmp_env, DB_DIR, MDB_RDONLY, 0)) {
+				mdb_env_open(tmp_env, DB_DIR, MDB_RDONLY|MDB_NOLOCK, 0)) {
 			msg(LOG_WARNING,
 			    "autosize: could not inspect LMDB – keeping %u MiB",
 			    config->db_max_size);
@@ -397,6 +427,28 @@ static int init_db(const conf_t *config)
 
 static unsigned get_pages_in_use(void);
 static unsigned long pages, max_pages;
+
+/*
+ * close_env - close LMDB env and clear cached handle state
+ * @do_close_dbi: non-zero closes cached dbi before env close
+ *
+ * Returns: none
+ */
+static void close_env(int do_close_dbi)
+{
+	if (env == NULL)
+		return;
+
+	if (do_close_dbi)
+		mdb_close(env, dbi);
+
+	mdb_env_close(env);
+	env = NULL;
+	dbi_init = 0;
+	lt_cursor = NULL;
+	lt_txn = NULL;
+}
+
 static void close_db(int do_report)
 {
 	if (do_report) {
@@ -417,8 +469,7 @@ static void close_db(int do_report)
 	}
 
 	// Now close down
-	mdb_close(env, dbi);
-	mdb_env_close(env);
+	close_env(1);
 }
 
 static void check_db_size(const conf_t *config)
@@ -458,13 +509,32 @@ static void check_db_size(const conf_t *config)
 	}
 }
 
-void database_report(FILE *f)
+/*
+ * database_config_report - write trust database configured size.
+ * @f: report stream.
+ * Returns nothing.
+ */
+void database_config_report(FILE *f)
 {
 	fprintf(f, "Trust database max pages: %lu\n", max_pages);
+}
+
+/*
+ * database_utilization_report - write current trust database utilization.
+ * @f: report stream.
+ * Returns nothing.
+ */
+void database_utilization_report(FILE *f)
+{
 	fprintf(f, "Trust database pages in use: %lu (%lu%%)\n", pages,
 		max_pages ? ((100*pages)/max_pages) : 0);
 }
 
+void database_report(FILE *f)
+{
+	database_config_report(f);
+	database_utilization_report(f);
+}
 
 /*
  * A DBI has to be associated with any new txn instance. It can be
@@ -638,6 +708,7 @@ static char *path_to_hash(const char *path, const size_t path_len)
  * write_db - Persist a single trust record into the LMDB database.
  * @idx: Path string used as the key for the record. When the path exceeds
  *       the LMDB key size limit the function hashes the path before storage.
+ * @idx_len: Length hint for @idx. Pass 0 if length unknown.
  * @data: Serialized metadata for the path. The buffer contains the integrity
  *        status, file size, and SHA256 hash sourced from the backend loaders.
  *
@@ -645,12 +716,11 @@ static char *path_to_hash(const char *path, const size_t path_len)
  * 1 when the transaction cannot start, 2 on dbi open failure, 3 if mdb_put
  * reports an error, 4 if mdb_txn_commit fails, and 5 when key hashing fails.
  */
-static int write_db(const char *idx, const char *data)
+static int write_db(const char *idx, size_t idx_len, const char *data)
 {
 	MDB_val key, value;
 	MDB_txn *txn;
 	int rc, ret_val = 0;
-	size_t len;
 	char *hash = NULL;
 
 	if (mdb_txn_begin(env, NULL, 0, &txn))
@@ -661,10 +731,12 @@ static int write_db(const char *idx, const char *data)
 		return 2;
 	}
 
-	// Only scan enough to make a decision
-	len = strnlen(idx, MDB_maxkeysize+1);
-	if (len > MDB_maxkeysize) {
-		hash = path_to_hash(idx, len);
+	// do_memfd_update has the length, handle_record doesn't
+	if (idx_len == 0)
+		idx_len = strlen(idx);
+
+	if (idx_len > MDB_maxkeysize) {
+		hash = path_to_hash(idx, idx_len);
 		if (hash == NULL) {
 			abort_transaction(txn);
 			return 5;
@@ -673,7 +745,7 @@ static int write_db(const char *idx, const char *data)
 		key.mv_size = (SHA512_LEN * 2) + 1;
 	} else {
 		key.mv_data = (void *)idx;
-		key.mv_size = len;
+		key.mv_size = idx_len;
 	}
 	value.mv_data = (void *)data;
 	value.mv_size = strlen(data);
@@ -692,7 +764,7 @@ static int write_db(const char *idx, const char *data)
 	}
 
 out:
-	if (len > MDB_maxkeysize)
+	if (idx_len > MDB_maxkeysize)
 		free(hash);
 
 	return ret_val;
@@ -705,8 +777,6 @@ out:
  * a read lock every time and initial a whole transaction. It returns
  * a 0 on success and a 1 on error.
  */
-static MDB_txn *lt_txn = NULL;
-static MDB_cursor *lt_cursor = NULL;
 static int start_long_term_read_ops(void)
 {
 	int rc;
@@ -749,10 +819,20 @@ static void end_long_term_read_ops(void)
 static unsigned get_pages_in_use(void)
 {
 	MDB_stat st;
+	int rc;
 
-	start_long_term_read_ops();
-	mdb_stat(lt_txn, dbi, &st);
+	if (start_long_term_read_ops()) {
+		pages = 0;
+		return 0;
+	}
+
+	rc = mdb_stat(lt_txn, dbi, &st);
 	end_long_term_read_ops();
+	if (rc) {
+		pages = 0;
+		return 0;
+	}
+
 	pages = st.ms_leaf_pages + st.ms_branch_pages +
 		st.ms_overflow_pages;
 	return st.ms_psize;
@@ -763,10 +843,15 @@ static unsigned get_pages_in_use(void)
 static long get_number_of_entries(void)
 {
 	MDB_stat status;
+	int rc;
 
-	start_long_term_read_ops();
-	mdb_stat(lt_txn, dbi, &status);
+	if (start_long_term_read_ops())
+		return -1;
+
+	rc = mdb_stat(lt_txn, dbi, &status);
 	end_long_term_read_ops();
+	if (rc)
+		return -1;
 
 	return status.ms_entries;
 }
@@ -787,8 +872,8 @@ static char *lt_read_db(const char *index, int operation, int *error)
 	*error = 1; // Assume an error
 
 	// If the path is too long, convert to a hash
-	// Only scan enough to make a decision
-	len = strnlen(index, MDB_maxkeysize+1);
+	// Need the whole length so read/write matches
+	len = strlen(index);
 	if (len > MDB_maxkeysize) {
 		hash = path_to_hash(index, len);
 		if (hash == NULL)
@@ -1009,8 +1094,8 @@ int do_memfd_update(int memfd, long *entries)
 			if (delim == NULL) //bad line ? should never happen
 				continue;
 
-			//            index, data
-			res = write_db(buff, delim + 1);
+			//            index, size, data
+			res = write_db(buff, delim - buff, delim + 1);
 			if (res) {
 				msg(LOG_ERR,
 				    "Error (%d) writing key=\"%s\" data=\"%s\"",
@@ -1416,6 +1501,8 @@ int init_database(conf_t *config)
 	// update_lock is used in update_database()
 	pthread_mutex_init(&update_lock, NULL);
 	pthread_mutex_init(&rule_lock, NULL);
+	update_lock_inited = 1;
+	rule_lock_inited = 1;
 
 	if (migrate_database())
 		return 1;
@@ -1656,13 +1743,25 @@ int check_trust_database(const char *path, struct file_info *info, int fd)
 {
 	int retval = 0, error;
 	int res;
+	struct decision_timing_span lock_timing;
+	struct decision_timing_span read_timing;
+	struct decision_timing_span total_timing;
 
 	// this function is going to be used from decision_thread that means
 	// we need to be sure database won't change under our hands.
+	decision_timing_trust_db_stage_begin(DECISION_TIMING_TRUST_DB_TOTAL,
+					     &total_timing);
+	decision_timing_trust_db_stage_begin(
+		DECISION_TIMING_TRUST_DB_LOCK_WAIT, &lock_timing);
 	lock_update_thread();
+	decision_timing_stage_end(&lock_timing);
 
+	decision_timing_trust_db_stage_begin(DECISION_TIMING_TRUST_DB_READ,
+					     &read_timing);
 	if (start_long_term_read_ops()) {
+		decision_timing_stage_end(&read_timing);
 		unlock_update_thread();
+		decision_timing_stage_end(&total_timing);
 		return -1;
 	}
 
@@ -1696,7 +1795,9 @@ int check_trust_database(const char *path, struct file_info *info, int fd)
 	}
 
 	end_long_term_read_ops();
+	decision_timing_stage_end(&read_timing);
 	unlock_update_thread();
+	decision_timing_stage_end(&total_timing);
 
 	return retval;
 }
@@ -1711,11 +1812,58 @@ void close_database(void)
 
 	// we can close db when we are really sure update_thread does not exist
 	close_db(1);
-	pthread_mutex_destroy(&update_lock);
-	pthread_mutex_destroy(&rule_lock);
+	if (update_lock_inited) {
+		pthread_mutex_destroy(&update_lock);
+		update_lock_inited = 0;
+	}
+	if (rule_lock_inited) {
+		pthread_mutex_destroy(&rule_lock);
+		rule_lock_inited = 0;
+	}
 
 	backend_close();
 	unlink_fifo();
+}
+
+/*
+ * database_open_for_tests - Open LMDB for isolated unit test execution.
+ * @config: Configuration providing map size and integrity mode.
+ *
+ * Returns 0 on success or the init_db return code on failure.
+ */
+int database_open_for_tests(conf_t *config)
+{
+	if (!update_lock_inited) {
+		pthread_mutex_init(&update_lock, NULL);
+		update_lock_inited = 1;
+	}
+
+	if (!rule_lock_inited) {
+		pthread_mutex_init(&rule_lock, NULL);
+		rule_lock_inited = 1;
+	}
+
+	return init_db(config);
+}
+
+/*
+ * database_close_for_tests - Close LMDB state opened via test helper API.
+ *
+ * Returns: none.
+ */
+void database_close_for_tests(void)
+{
+	close_db(0);
+
+	if (update_lock_inited) {
+		pthread_mutex_destroy(&update_lock);
+		update_lock_inited = 0;
+	}
+
+	if (rule_lock_inited) {
+		pthread_mutex_destroy(&rule_lock);
+		rule_lock_inited = 0;
+	}
 }
 
 
@@ -1758,6 +1906,13 @@ void set_integrity_mode(integrity_t mode)
  * Lock wrapper for rule mutex
  */
 void lock_rule(void) {
+	/*
+	 * Rules load before init_database() creates this mutex, and the final
+	 * shutdown report can run after close_database() destroys it. Those
+	 * phases are single-threaded with no rule reload race to serialize.
+	 */
+	if (!rule_lock_inited)
+		return;
 	pthread_mutex_lock(&rule_lock);
 	//msg(LOG_DEBUG, "lock_rule()");
 }
@@ -1766,6 +1921,8 @@ void lock_rule(void) {
  * Unlock wrapper for rule mutex
  */
 void unlock_rule(void) {
+	if (!rule_lock_inited)
+		return;
 	pthread_mutex_unlock(&rule_lock);
 	//msg(LOG_DEBUG, "unlock_rule()");
 }
@@ -1835,13 +1992,13 @@ static int handle_record(const char * buffer)
 {
 	char path[2048+1];
 	char hash[64+1];
-	off_t size;
+	size_t size;
 
 	if (stop)
 		return 1;
 
 	// validating input
-	int res = sscanf(buffer, "%2048s %lu %64s", path, &size, hash);
+	int res = sscanf(buffer, "%2048s %zu %64s", path, &size, hash);
 	msg(LOG_DEBUG, "update_thread: Parsing input buffer: %s", buffer);
 	msg(LOG_DEBUG,
 	    "update_thread: Parsing input words(expected 3): %d",
@@ -1858,7 +2015,7 @@ static int handle_record(const char * buffer)
 
 	msg(LOG_DEBUG, "update_thread: Saving %s %s", path, data);
 	lock_update_thread();
-	write_db(path, data);
+	write_db(path, 0, data);
 	unlock_update_thread();
 
 	return 0;
@@ -1867,6 +2024,21 @@ static int handle_record(const char * buffer)
 void set_reload_trust_database(void)
 {
 	atomic_store_explicit(&reload_db, true, memory_order_release);
+}
+
+/*
+ * record_trust_reload_failure - count a failed trust database reload.
+ * @void: no arguments are required.
+ *
+ * Failed trust reloads currently keep compatibility behavior. The counter
+ * gives later high-security profiles a single place to drive fail-closed or
+ * degraded decisions.
+ *
+ * Returns nothing.
+ */
+static void record_trust_reload_failure(void)
+{
+	failure_action_record(FAILURE_REASON_TRUST_RELOAD_FAILURE);
 }
 
 static void do_reload_db(conf_t* config)
@@ -1884,29 +2056,42 @@ static void do_reload_db(conf_t* config)
 		msg(LOG_INFO, "autosize: map size recomputed to %u MiB",
 			config->db_max_size);
 
+		/*
+		 * LMDB may unmap/remap the environment during resize. Use
+		 * the same lock that protects decision reads and rebuild
+		 * writes before touching the live map.
+		 */
 		if (config->db_max_size < old_db_max_size) {
-			mdb_env_close(env);
-			env = NULL;
+			lock_update_thread();
+			close_env(0);
 
-			if ((rc = init_db(config))) {
+			rc = init_db(config);
+			unlock_update_thread();
+
+			if (rc) {
 				msg(LOG_ERR,
 			     "Cannot open the trust database, init_db() (%d)",
 					rc);
 				if (stop)
 					goto out;
 
+				record_trust_reload_failure();
 				close(ffd[0].fd);
 				backend_close();
 				unlink_fifo();
 				exit(rc);
 			}
 		} else if (config->db_max_size > old_db_max_size) {
+			lock_update_thread();
 			rc = mdb_env_set_mapsize(env,
 				(size_t)config->db_max_size * MEGABYTE);
+			unlock_update_thread();
 			if (rc) {
+				config->db_max_size = old_db_max_size;
 				msg(LOG_ERR,
 					"env_set_mapsize error: %s",
 					mdb_strerror(rc));
+				record_trust_reload_failure();
 				goto out;
 			}
 		}
@@ -1914,12 +2099,14 @@ static void do_reload_db(conf_t* config)
 
 	if ((rc = backend_init(config))) {
 		msg(LOG_ERR, "Failed to load trust data from backend (%d)", rc);
+		record_trust_reload_failure();
 		close_db(0);
 		goto out;
 	}
 
 	if ((rc = backend_load(config))) {
 		msg(LOG_ERR, "Failed to load data from backend (%d)", rc);
+		record_trust_reload_failure();
 		close_db(0);
 		goto out;
 	}
@@ -1930,6 +2117,7 @@ static void do_reload_db(conf_t* config)
 		if (stop)
 			goto out;
 
+		record_trust_reload_failure();
 		close(ffd[0].fd);
 		backend_close();
 		unlink_fifo();
@@ -1943,9 +2131,36 @@ out:
 	backend_close();
 }
 
+/*
+ * reload_rules_from_file - perform a requested rule reload.
+ * @config: daemon configuration used for parsing syslog fields.
+ *
+ * Returns 0 on success and non-zero on failure.
+ */
+static int reload_rules_from_file(conf_t *config)
+{
+	int rc;
+
+	if (load_rule_file()) {
+		failure_action_record(FAILURE_REASON_RULE_RELOAD_FAILURE);
+		msg(LOG_ERR,
+		    "Rule reload aborted: unable to open rules file (%s)",
+		    strerror(errno));
+		return 1;
+	}
+
+	lock_rule();
+	rc = do_reload_rules(config);
+	if (rc)
+		msg(LOG_ERR, "Rule reload failed; previous policy preserved");
+	unlock_rule();
+	return rc;
+}
+
 static void *update_thread_main(void *arg)
 {
 	int rc;
+	int flags;
 	sigset_t sigs;
 	char buff[BUFFER_SIZE];
 	char err_buff[BUFFER_SIZE];
@@ -1971,7 +2186,21 @@ static void *update_thread_main(void *arg)
 			return NULL;
 	}
 
-	fcntl(ffd[0].fd, F_SETFL, O_NONBLOCK);
+	/*
+	 * fd_fgets_r() must not block if poll readiness is consumed or only
+	 * a partial line is available.
+	 */
+	flags = fcntl(ffd[0].fd, F_GETFL);
+	if (flags == -1) {
+		msg(LOG_ERR, "Failed to read pipe flags (%s)",
+		    strerror_r(errno, err_buff, BUFFER_SIZE));
+		goto finalize;
+	}
+	if (fcntl(ffd[0].fd, F_SETFL, flags | O_NONBLOCK) == -1) {
+		msg(LOG_ERR, "Failed to set non-blocking pipe mode (%s)",
+		    strerror_r(errno, err_buff, BUFFER_SIZE));
+		goto finalize;
+	}
 	ffd[0].events = POLLIN;
 
 	while (!stop) {
@@ -1990,15 +2219,7 @@ static void *update_thread_main(void *arg)
 
 		if (reload_rules) {
 			reload_rules = false;
-			if (load_rule_file()) {
-			    msg(LOG_ERR,
-			      "Rule reload aborted: unable to open rules file (%s)",
-			      strerror(errno));
-			} else {
-				lock_rule();
-				do_reload_rules(config);
-				unlock_rule();
-			}
+			reload_rules_from_file(config);
 		}
 		// got SIGHUP
 		if (atomic_exchange_explicit(&reload_db, false,
@@ -2086,7 +2307,7 @@ static void *update_thread_main(void *arg)
 								break;
 							}
 
-							if (isspace(buff[i]))
+							if (isspace((unsigned char)buff[i]))
 								continue;
 
 							msg(LOG_ERR, "Cannot handle data \"%s\" from pipe", buff);
@@ -2113,17 +2334,7 @@ static void *update_thread_main(void *arg)
 							 * daemon to re-parse policy files.
 							 */
 							do_operation = DB_NO_OP;
-
-							if (load_rule_file()) {
-								msg(LOG_ERR,
-			     "Rule reload aborted: unable to open rules file (%s)",
-								strerror(errno));
-							} else {
-								lock_rule();
-								do_reload_rules(
-									config);
-								unlock_rule();
-							}
+							reload_rules_from_file(config);
 
 							// got "2" -> flush cache
 						} else if (do_operation == FLUSH_CACHE) {

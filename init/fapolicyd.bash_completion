@@ -7,10 +7,13 @@ _fapolicydcli()
 	COMPREPLY=()
 	cur="${COMP_WORDS[COMP_CWORD]}"
 	prev="${COMP_WORDS[COMP_CWORD-1]}"
-	opts="--check-config --check-path --check-status --check-trustdb \
-		--check-watch_fs --check-ignore_mounts --delete-db --dump-db \
+	opts="--check-config --check-path --check-rules --check-status --check-metrics \
+		--check-trustdb --check-watch_fs --check-ignore_mounts \
+		--delete-db --dump-db \
 		--file --filter --ftype --help --list --update --reload-rules \
-		--test-filter --trust-file --verbose -h -d -D -f -t -l -u -r"
+		--reset-metrics --timing-start --timing-stop --timer-start \
+		--timer-stop --test-filter \
+		--trust-file --lint --verbose --yes -h -d -D -f -t -l -u -r -y"
 
 	# Handle file management subcommands specially so we can complete file paths
 	local file_mode=false subcmd="" have_path=0 filter_used=0 trust_used=0
@@ -116,6 +119,19 @@ _fapolicydcli()
 			fi
 			return 0
 		;;
+		--check-rules)
+			if [[ ${cur} == -* ]]; then
+				COMPREPLY=($(compgen -W '--lint' -- "${cur}"))
+				return 0
+			fi
+			if [ -e /usr/share/bash-completion/bash_completion ] ; then
+				_filedir
+			else
+				compopt -o filenames 2>/dev/null
+				COMPREPLY=( $(compgen -f -- ${cur}) )
+			fi
+			return 0
+		;;
 		--trust-file)
 			if [ -e /usr/share/bash-completion/bash_completion ] ; then
 				_filedir
@@ -136,23 +152,23 @@ _fapolicydcli()
 
 _fapolicyd()
 {
-	local cur prev opts
+	local cur opts
 	COMPREPLY=()
 	cur="${COMP_WORDS[COMP_CWORD]}"
-	prev="${COMP_WORDS[COMP_CWORD-1]}"
-	opts="--debug --debug-deny --help --mounts --no-details --permissive --version"
+	opts="--debug --debug-deny --help --mounts= --no-details --permissive --version"
 
-	case ${prev} in
-		--mounts)
-			if [ -e /usr/share/bash-completion/bash_completion ] ; then
-				_filedir
-			else
-				compopt -o filenames 2>/dev/null
-				COMPREPLY=( $(compgen -f -- ${cur}) )
-			fi
-			return 0
-		;;
-	esac
+	if [[ ${cur} == --mounts=* ]]; then
+		local mount_cur=${cur#--mounts=}
+		if [ -e /usr/share/bash-completion/bash_completion ] ; then
+			_filedir
+			COMPREPLY=( ${COMPREPLY/#/--mounts=} )
+		else
+			compopt -o filenames 2>/dev/null
+			COMPREPLY=( $(compgen -f -- ${mount_cur}) )
+			COMPREPLY=( ${COMPREPLY/#/--mounts=} )
+		fi
+		return 0
+	fi
 
 	if [[ ${cur} == -* ]] ; then
 		COMPREPLY=( $(compgen -W "${opts}" -- ${cur}) )

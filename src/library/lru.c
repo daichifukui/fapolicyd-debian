@@ -111,6 +111,7 @@ static void dump_queue_stats(const Queue *q)
 				q->total ? (100*q->count)/q->total : 0);
 	msg(LOG_DEBUG, "%s hits: %lu", q->name, q->hits);
 	msg(LOG_DEBUG, "%s misses: %lu", q->name, q->misses);
+	msg(LOG_DEBUG, "%s collisions: %lu", q->name, q->collisions);
 	msg(LOG_DEBUG, "%s evictions: %lu (%lu%%)", q->name, q->evictions,
 				q->hits ? (100*q->evictions)/q->hits : 0);
 }
@@ -127,6 +128,7 @@ static Queue *create_queue(unsigned int qsize, const char *name)
 	queue->count = 0;
 	queue->hits = 0;
 	queue->misses = 0;
+	queue->collisions = 0;
 	queue->evictions = 0;
 	queue->front = queue->end = NULL;
 
@@ -263,6 +265,8 @@ static void remove_node(Queue *queue, const QNode *node)
 		queue->front = node->next;
 		if (queue->front)
 			queue->front->prev = NULL;
+		else
+			queue->end = NULL;
 		goto out;
 	} else {
 		if (node->prev->next != node) {
@@ -355,6 +359,38 @@ void lru_evict(Queue *queue, unsigned int key)
 	queue->evictions++;
 }
 
+/*
+ * lru_record_collision - count an unusable cache entry for this key.
+ * @queue: cache queue whose lookup collided.
+ *
+ * The LRU layer indexes by a bounded hash key and callers compare the
+ * complete subject or object identity after lookup. Callers use this counter
+ * when a populated slot mapped by the key has to be evicted because that
+ * complete identity did not match.
+ */
+void lru_record_collision(Queue *queue)
+{
+	if (queue)
+		queue->collisions++;
+}
+
+/*
+ * lru_peek_slot - inspect a cache slot without changing LRU order.
+ * @queue: cache queue to inspect.
+ * @key: hash index to read.
+ *
+ * Returns the node currently stored at @key, or NULL if the slot is empty or
+ * @key is outside the cache. Callers must not free or relink the returned
+ * node.
+ */
+QNode *lru_peek_slot(const Queue *queue, unsigned int key)
+{
+	if (queue == NULL || key >= queue->total)
+		return NULL;
+
+	return queue->hash->array[key];
+}
+
 // Make a new entry with item to be assigned later
 // and setup the hash key
 static void enqueue(Queue *queue, unsigned int key)
@@ -442,6 +478,44 @@ void destroy_lru(Queue *queue)
 
 	destroy_hash(queue->hash);
 	destroy_queue(queue);
+}
+
+/*
+ * lru_metrics_snapshot - copy cache counters, optionally resetting them.
+ * @queue: cache queue to read.
+ * @metrics: destination metrics snapshot.
+ * @reset: non-zero resets interval counters after copying them.
+ *
+ * Cache occupancy and capacity are state values and are never reset.
+ * A missing queue produces an empty "Unknown" snapshot so callers can report
+ * partial startup or teardown state without reading uninitialized data.
+ */
+void lru_metrics_snapshot(Queue *queue, struct lru_metrics *metrics,
+		int reset)
+{
+	if (metrics == NULL)
+		return;
+
+	memset(metrics, 0, sizeof(*metrics));
+	metrics->name = "Unknown";
+
+	if (queue == NULL)
+		return;
+
+	metrics->name = queue->name ? queue->name : "Unknown";
+	metrics->count = queue->count;
+	metrics->total = queue->total;
+	metrics->hits = queue->hits;
+	metrics->misses = queue->misses;
+	metrics->collisions = queue->collisions;
+	metrics->evictions = queue->evictions;
+
+	if (reset) {
+		queue->hits = 0;
+		queue->misses = 0;
+		queue->collisions = 0;
+		queue->evictions = 0;
+	}
 }
 
 unsigned int compute_subject_key(const Queue *queue, unsigned int pid)

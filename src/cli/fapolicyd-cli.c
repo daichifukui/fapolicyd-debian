@@ -42,15 +42,16 @@
 #include <limits.h>
 #include <signal.h>
 #include <ftw.h>
-#include <mntent.h>
 #include <libgen.h>	// basename
 #include "policy.h"
+#include "rules.h"
 #include "database.h"
 #include "file-cli.h"
 #include "file.h"
 #include "fapolicyd-backend.h"
 #include "string-util.h"
 #include "daemon-config.h"
+#include "gcc-attributes.h"
 #include "message.h"
 #include "llist.h"
 #include "avl.h"
@@ -58,17 +59,38 @@
 #include "paths.h"
 #include "filter.h"
 #include "file.h"
+#include "ignore-mounts.h"
+#include "rule-lint.h"
 
 bool verbose = false;
+static bool lint_rules = false;
+static bool assume_yes = false;
+
+static int send_state_report_signal(unsigned int pid, report_intent_t intent,
+		char *reason, size_t reason_len)
+	__attr_access ((__write_only__, 3, 4));
+static int send_timing_signal(unsigned int pid, report_intent_t intent,
+		char *reason, size_t reason_len)
+	__attr_access ((__write_only__, 3, 4));
+static int get_daemon_pid(unsigned int *pid, char *reason, size_t reason_len)
+	__attr_access ((__write_only__, 2, 3));
 
 static const char *usage =
 "Fapolicyd CLI Tool\n\n"
 "--check-config        Check the daemon config for syntax errors\n"
 "--check-path          Check files in $PATH against the trustdb for problems\n"
-"--check-status        Dump the deamon's internal performance statistics\n"
+"--check-status        Dump daemon health and configuration state\n"
+"--check-metrics       Dump daemon runtime counters and cache metrics\n"
 "--check-trustdb       Check the trustdb against files on disk for problems\n"
 "--check-watch_fs      Check watch_fs against currently mounted file systems\n"
 "--check-ignore_mounts [path] Scan ignored mounts for executable content\n"
+"--check-rules [path]  Validate rules file syntax without loading\n"
+"--lint                Enable policy lint warnings with --check-rules\n"
+"--reset-metrics       Dump metrics and reset counters when daemon allows it\n"
+"--timing-start        Start a manual decision timing run\n"
+"--timing-stop         Stop manual decision timing and dump timing report\n"
+"--timer-start         Alias for --timing-start\n"
+"--timer-stop          Alias for --timing-stop\n"
 "--verbose             Enable verbose output for select commands\n"
 "-d, --delete-db       Delete the trust database\n"
 "-D, --dump-db         Dump the trust database contents\n"
@@ -77,10 +99,11 @@ static const char *usage =
 "-t, --ftype file-path Prints out the mime type of a file\n"
 "-l, --list            Prints a list of the daemon's rules with numbers\n"
 "-r, --reload-rules    Notifies fapolicyd to perform reload of rules\n"
+"-y, --yes             Do not prompt before a manual metrics reset\n"
 #ifdef HAVE_LIBRPM
 "--test-filter path    Test FILTER_FILE against path and trace to stdout\n"
 #endif
-"--filter             Use FILTER_FILE for --file add or update\n"
+"--filter              Use FILTER_FILE for --file add or update\n"
 "--trust-file file     Use after --file to specify trust file\n"
 "-u, --update          Notifies fapolicyd to perform update of database\n"
 ;
@@ -94,6 +117,15 @@ static struct option long_opts[] =
 	{"check-trustdb",0, NULL,  3 },
 	{"check-status",0, NULL,  4 },
 	{"check-path",  0, NULL,  5 },
+	{"check-metrics",0, NULL, 14 },
+	{"check-rules",  2, NULL, 9 },
+	{"lint",	0, NULL, 10 },
+	{"reset-metrics", 0, NULL, 11 },
+	{"timing-start",	0, NULL, 12 },
+	{"timing-stop",	0, NULL, 13 },
+	{"timer-start",	0, NULL, 12 },
+	{"timer-stop",	0, NULL, 13 },
+	{"yes",		0, NULL, 'y'},
 	{"delete-db",	0, NULL, 'd'},
 	{"dump-db",	0, NULL, 'D'},
 	{"file",	1, NULL, 'f'},
@@ -120,20 +152,12 @@ static void reset_config(void)
 
 typedef enum _reload_code { DB, RULES} reload_code;
 
-struct mount_scan_state {
-	const avl_tree_t *languages;
-	unsigned long *count;
-	int had_error;
-};
-
-static struct mount_scan_state scan_state;
-
-static char *get_line(FILE *f, unsigned *lineno)
+static char *get_line(FILE *f)
 {
 	char *line = NULL;
 	size_t len = 0;
 
-	while (getline(&line, &len, f) != -1) {
+	if (getline(&line, &len, f) != -1) {
 		/* remove newline */
 		char *ptr = strchr(line, 0x0a);
 		if (ptr)
@@ -178,14 +202,14 @@ static int do_dump_db(void)
 	if (rc) {
 		fprintf(stderr, "mdb_env_open failed, error %d %s\n", rc,
 							mdb_strerror(rc));
-		rc = CLI_EXIT_DB_ERROR;
+		exit_rc = CLI_EXIT_DB_ERROR;
 		goto env_close;
 	}
 	rc = mdb_env_stat(env, &status);
 	if (rc) {
 		fprintf(stderr, "mdb_env_stat failed, error %d %s\n", rc,
 							mdb_strerror(rc));
-		rc = CLI_EXIT_DB_ERROR;
+		exit_rc = CLI_EXIT_DB_ERROR;
 		goto env_close;
 	}
 	if (status.ms_entries == 0) {
@@ -196,7 +220,7 @@ static int do_dump_db(void)
 	if (rc) {
 		fprintf(stderr, "mdb_txn_begin failed, error %d %s\n", rc,
 							mdb_strerror(rc));
-		rc = 1;
+		exit_rc = CLI_EXIT_DB_ERROR;
 		goto env_close;
 	}
 	rc = mdb_dbi_open(txn, DB_NAME, MDB_DUPSORT, &dbi);
@@ -223,7 +247,7 @@ static int do_dump_db(void)
 	do {
 		char *path = NULL, *data = NULL, sha[FILE_DIGEST_STRING_MAX];
 		unsigned int tsource;
-		off_t size;
+		size_t size;
 		const char *source;
 
 		path = malloc(key.mv_size + 1);
@@ -240,11 +264,11 @@ static int do_dump_db(void)
 		memcpy(data, val.mv_data, val.mv_size);
 		data[val.mv_size] = 0;
 
-		if (sscanf(data, DATA_FORMAT, &tsource, &size, sha) != 3)
+		if (sscanf(data, DATA_FORMAT_IN, &tsource, &size, sha) != 3)
 			goto next_record;
 
 		source = lookup_tsource(tsource);
-		printf("%s %s %lu %s\n", source, path, size, sha);
+		printf("%s %s %zu %s\n", source, path, size, sha);
 
 next_record:
 		free(data);
@@ -427,7 +451,11 @@ static int do_ftype(const char *path)
 	i.mode = sb.st_mode;
 	i.size = sb.st_size;
 
-	file_init();
+	if (file_init()) {
+		fprintf(stderr, "Cannot initialize file helper libraries\n");
+		close(fd);
+		return CLI_EXIT_INTERNAL;
+	}
 	ptr = get_file_type_from_fd(fd, &i, path, sizeof(buf), buf);
 	file_close();
 	close(fd);
@@ -442,7 +470,7 @@ static int do_ftype(const char *path)
 
 static int do_list(void)
 {
-	unsigned count = 1, lineno = 0;
+	unsigned count = 1;
 	FILE *f = fopen(OLD_RULES_FILE, "rm");
 	char *buf;
 
@@ -465,9 +493,8 @@ static int do_list(void)
 		}
 	}
 
-	while ((buf = get_line(f, &lineno))) {
+	while ((buf = get_line(f))) {
 		char *str = buf;
-		lineno++;
 		while (*str) {
 			if (!isblank(*str))
 				break;
@@ -680,7 +707,7 @@ static int check_watch_fs(void)
 
 
 	// Now search the list we just built
-	for (list_item_t *lptr = mnt.first; lptr; lptr = lptr->next) {
+	for (list_item_t *lptr = mnt.first; lptr; ) {
 		// See if the file system is watched
 		if (list_contains(&fs, lptr->index) == 0) {
 			found = 1;
@@ -694,7 +721,9 @@ static int check_watch_fs(void)
 
 			// Start from the beginning
 			lptr = mnt.first;
+			continue;
 		}
+		lptr = lptr->next;
 	}
 
 	reset_config();
@@ -706,491 +735,6 @@ static int check_watch_fs(void)
 	if (alloc_err)
 		return CLI_EXIT_INTERNAL;
 	return CLI_EXIT_SUCCESS;
-}
-
-/*
- * append_mount_entry - duplicate an ignore_mounts entry into a list.
- * @mount: trimmed ignore_mounts entry.
- * @data: list receiving duplicated entries.
- * Returns 0 on success and 1 on allocation failure.
- */
-static int append_mount_entry(const char *mount, void *data)
-{
-	list_t *mounts = data;
-	char *copy = strdup(mount);
-
-	if (copy == NULL)
-		return 1;
-
-	if (list_append(mounts, copy, NULL)) {
-		free(copy);
-		return 1;
-	}
-
-	return 0;
-}
-
-/*
- * populate_mount_list - split ignore_mounts string into individual entries.
- * @ignore_list: comma separated mount list from the configuration.
- * @mounts: list that receives duplicated mount paths.
- * Returns 0 on success and 1 on allocation failure.
- */
-static int populate_mount_list(const char *ignore_list, list_t *mounts)
-{
-	int rc;
-
-	if (ignore_list == NULL)
-		return 0;
-
-	rc = iterate_ignore_mounts(ignore_list, append_mount_entry, mounts);
-	if (rc) {
-		list_empty(mounts);
-		return 1;
-	}
-
-	return 0;
-}
-
-struct language_entry {
-	avl_t avl;
-	char *mime;
-};
-
-/*
- * compare_language_entry - compare two MIME tree nodes alphabetically.
- * @a: first tree entry for comparison.
- * @b: second tree entry for comparison.
- * Returns <0 when @a sorts before @b, >0 when it sorts after, and 0 when they
- * match.
- */
-static int compare_language_entry(void *a, void *b)
-{
-	const struct language_entry *la = a;
-	const struct language_entry *lb = b;
-
-	return strcmp(la->mime, lb->mime);
-}
-
-/*
- * insert_language_mime - add a MIME string to the %languages tree.
- * @languages: AVL tree tracking the known MIME values.
- * @mime: MIME string trimmed from the rules file.
- * Returns 0 on success and 1 on allocation failure.
- */
-static int insert_language_mime(avl_tree_t *languages, const char *mime)
-{
-	struct language_entry *entry;
-	avl_t *ret;
-
-	entry = malloc(sizeof(*entry));
-	if (entry == NULL)
-		return 1;
-
-	entry->mime = strdup(mime);
-	if (entry->mime == NULL) {
-		free(entry);
-		return 1;
-	}
-
-	ret = avl_insert(languages, &entry->avl);
-	if (ret != &entry->avl) {
-		free(entry->mime);
-		free(entry);
-	}
-
-	return 0;
-}
-
-/*
- * free_language_mimes - release all nodes stored in the MIME AVL tree.
- * @languages: AVL tree previously filled by load_language_mimes().
- */
-static void free_language_mimes(avl_tree_t *languages)
-{
-	while (languages->root) {
-		struct language_entry *entry =
-			(struct language_entry *)languages->root;
-
-		avl_remove(languages, &entry->avl);
-		free(entry->mime);
-		free(entry);
-	}
-}
-
-/*
- * load_language_mimes - gather MIME types belonging to %languages.
- * @languages: AVL tree populated with MIME type strings.
- * @source_path: returns the path used while loading definitions.
- * Returns 0 on success and 1 on failure.
- */
-static int load_language_mimes(avl_tree_t *languages, const char **source_path)
-{
-	FILE *fp;
-	char *line = NULL;
-	size_t len = 0;
-	int rc = 1, found = 0;
-
-	*source_path = LANGUAGE_RULES_FILE;
-	fp = fopen(*source_path, "rm");
-	if (fp == NULL) {
-		*source_path = RULES_FILE;
-		fp = fopen(*source_path, "rm");
-		if (fp == NULL)
-			return 1;
-	}
-
-	while (getline(&line, &len, fp) != -1) {
-		char *entry = fapolicyd_strtrim(line);
-
-		if (strncmp(entry, "%languages=", 11) == 0) {
-			char *value = entry + 11;
-			char *tmp = strdup(value);
-			char *ptr, *saved;
-
-			if (tmp == NULL)
-				goto done;
-
-			ptr = strtok_r(tmp, ",", &saved);
-			while (ptr) {
-				char *mime = fapolicyd_strtrim(ptr);
-
-				if (*mime) {
-					if (insert_language_mime(languages, mime)) {
-						free(tmp);
-						free_language_mimes(languages);
-						goto done;
-					}
-				}
-				ptr = strtok_r(NULL, ",", &saved);
-			}
-			free(tmp);
-			found = 1;
-			break;
-		}
-	}
-
-	if (found)
-		rc = 0;
-
-done:
-	free(line);
-	fclose(fp);
-	return rc;
-}
-
-/*
- * is_mount_point - determine whether the supplied path is a mount point.
- * @path: directory to inspect.
- * Returns 1 when the path is mounted, 0 when it is not, and -1 when the
- * mount table cannot be read.
- */
-static int is_mount_point(const char *path)
-{
-	FILE *fp;
-	struct mntent *ent;
-
-	fp = setmntent(MOUNTS_FILE, "r");
-	if (fp == NULL)
-		return -1;
-
-	while ((ent = getmntent(fp))) {
-		if (strcmp(ent->mnt_dir, path) == 0) {
-			endmntent(fp);
-			return 1;
-		}
-	}
-
-	endmntent(fp);
-	return 0;
-}
-
-/*
- * validate_override_mount - verify CLI override path and copy it to config.
- * @override: path supplied by the administrator.
- * Returns 0 on success and 1 on failure.
- */
-static int validate_override_mount(const char *override)
-{
-	char resolved[PATH_MAX];
-	char *rpath;
-	struct stat sb;
-	int mount_rc;
-
-	rpath = realpath(override, resolved);
-	if (rpath == NULL) {
-		fprintf(stderr, "Cannot resolve %s (%s)\n", override, strerror(errno));
-		return CLI_EXIT_PATH_CONFIG;
-	}
-	if (stat(rpath, &sb) || S_ISDIR(sb.st_mode) == 0) {
-		fprintf(stderr, "%s is not a directory\n", rpath);
-		return CLI_EXIT_PATH_CONFIG;
-	}
-
-	mount_rc = is_mount_point(rpath);
-	if (mount_rc <= 0) {
-		if (mount_rc == 0)
-			fprintf(stderr, "%s is not a mount point\n", rpath);
-		else
-			fprintf(stderr, "Unable to read %s (%s)\n", MOUNTS_FILE,
-				strerror(errno));
-		return CLI_EXIT_PATH_CONFIG;
-	}
-
-	free((void *)config.ignore_mounts);
-	config.ignore_mounts = strdup(rpath);
-	if (config.ignore_mounts == NULL) {
-		fprintf(stderr, "Out of memory\n");
-		return CLI_EXIT_INTERNAL;
-	}
-
-	return CLI_EXIT_SUCCESS;
-}
-
-/*
- * load_ignore_mounts_config - populate ignore_mounts field for scanning.
- * @override: optional CLI path override.
- * Returns 0 on success and 1 on failure.
- */
-static int load_ignore_mounts_config(const char *override)
-{
-	if (override)
-		return validate_override_mount(override);
-
-	set_message_mode(MSG_STDERR, DBG_YES);
-	if (load_daemon_config(&config))
-		return CLI_EXIT_PATH_CONFIG;
-
-	return CLI_EXIT_SUCCESS;
-}
-
-/*
- * inspect_mount_file - nftw callback that records suspicious files.
- * @fpath: path of the file being inspected.
- * @sb: stat buffer describing the file.
- * @typeflag_unused: unused nftw type flag.
- * @ftwbuf_unused: unused nftw traversal metadata.
- * Returns FTW_CONTINUE so the walk keeps running.
- */
-static int inspect_mount_file(const char *fpath, const struct stat *sb,
-	int typeflag_unused __attribute__ ((unused)),
-	struct FTW *ftwbuf_unused __attribute__ ((unused)))
-{
-	int fd;
-	struct file_info info;
-	char buf[128];
-	char *mime;
-
-	/* Only evaluate regular files discovered during the walk. */
-	if (S_ISREG(sb->st_mode) == 0)
-		return FTW_CONTINUE;
-
-	/* Open the file and collect metadata for libmagic. */
-	fd = open(fpath, O_RDONLY|O_CLOEXEC);
-	if (fd < 0) {
-		fprintf(stderr, "Unable to open %s (%s)\n", fpath, strerror(errno));
-		scan_state.had_error = 1;
-		return FTW_CONTINUE;
-	}
-
-	memset(&info, 0, sizeof(info));
-	info.device = sb->st_dev;
-	info.inode = sb->st_ino;
-	info.mode = sb->st_mode;
-	info.size = sb->st_size;
-	info.time = sb->st_mtim;
-
-	mime = get_file_type_from_fd(fd, &info, fpath, sizeof(buf), buf);
-	close(fd);
-	if (mime == NULL) {
-		fprintf(stderr, "Unable to determine mime for %s\n", fpath);
-		scan_state.had_error = 1;
-		return FTW_CONTINUE;
-	}
-
-	/* Look up the MIME in the %languages tree and report matches. */
-	struct language_entry key = {
-		.mime = buf,
-	};
-
-	if (avl_search(scan_state.languages, &key.avl)) {
-		if (verbose)
-			printf("%s: %s\n", fpath, buf);
-		if (scan_state.count)
-			(*scan_state.count)++;
-	}
-
-	return FTW_CONTINUE;
-}
-
-/*
- * scan_mount_entry - scan a single ignore_mounts entry for suspicious files.
- * @mount: entry from config.ignore_mounts.
- * @suspicious_total: aggregate counter updated with matches.
- * @override: 0 ignore_mounts list, 1 command line override
- * Returns 0 when the mount was scanned successfully and 1 when errors
- * prevent a full scan.
- */
-static int scan_mount_entry(const char *mount, unsigned long *suspicious_total,
-			    int override)
-{
-	char resolved[PATH_MAX];
-	char *rpath;
-	unsigned long mount_count = 0;
-	struct stat sb;
-	int rc = CLI_EXIT_SUCCESS;
-	int scanned = 0;
-
-	rpath = realpath(mount, resolved);
-	if (rpath == NULL) {
-		fprintf(stderr, "Cannot resolve %s (%s)\n", mount,
-			strerror(errno));
-		printf("Summary for %s: 0 suspicious file(s) (scan skipped)\n",
-		       mount);
-		return CLI_EXIT_PATH_CONFIG;
-	}
-
-	if (stat(rpath, &sb)) {
-		fprintf(stderr, "%s does not exist\n", rpath);
-		printf("Summary for %s: 0 suspicious file(s) (scan skipped)\n",
-		       rpath);
-		return CLI_EXIT_PATH_CONFIG;
-	}
-	if (S_ISDIR(sb.st_mode) == 0) {
-		fprintf(stderr, "%s is not a directory\n", rpath);
-		printf("Summary for %s: 0 suspicious file(s) (scan skipped)\n",
-		       rpath);
-		return CLI_EXIT_PATH_CONFIG;
-	}
-
-	const char *warning = NULL;
-	int mount_rc = check_ignore_mount_warning(MOUNTS_FILE, rpath, &warning);
-
-	if (warning) {
-		if (override && warning[0] == 'i')
-			warning += 20; // skip the ignore_mount part
-		fprintf(stderr, warning, rpath, MOUNTS_FILE);
-		fputc('\n', stderr);
-	}
-
-	// A warning was already printed -  just return
-	if (mount_rc != 1)
-		return CLI_EXIT_PATH_CONFIG;
-
-	scan_state.count = &mount_count;
-	scan_state.had_error = 0;
-	if (nftw(rpath, inspect_mount_file, 1024, FTW_PHYS)) {
-		fprintf(stderr, "Unable to scan %s (%s)\n", rpath,
-			strerror(errno));
-		printf("Summary for %s: 0 suspicious file(s) (scan skipped)\n",
-		       rpath);
-		rc = CLI_EXIT_IO;
-	} else
-		scanned = 1;
-
-	if (scan_state.had_error)
-		rc = CLI_EXIT_IO;
-
-	if (scanned) {
-		printf("Summary for %s: %lu suspicious file(s)\n", rpath,
-		       mount_count);
-		*suspicious_total += mount_count;
-	}
-
-	scan_state.count = NULL;
-
-	if (!scanned)
-		return rc;
-
-	return rc;
-}
-
-
-/*
- * check_ignore_mounts - validate ignore_mounts entries and scan for matches.
- * @override: optional mount path provided on the command line.
- * Returns CLI_EXIT_SUCCESS when no suspicious files are found, CLI_EXIT_GENERIC
- * when suspicious files are detected, and other CLI_EXIT_* codes on error.
- */
-static int check_ignore_mounts(const char *override)
-{
-	list_t mounts;
-	avl_tree_t languages;
-	int rc = CLI_EXIT_SUCCESS;
-	unsigned long suspicious_total = 0;
-	int errors = 0;
-	int file_ready = 0;
-	const char *languages_path;
-
-	reset_config();
-	list_init(&mounts);
-	avl_init(&languages, compare_language_entry);
-
-	/* Load ignore_mounts either from the override path or daemon config. */
-	rc = load_ignore_mounts_config(override);
-	if (rc)
-		goto finish;
-
-	if (config.ignore_mounts == NULL) {
-		printf("No ignore_mounts entries configured\n");
-		rc = CLI_EXIT_SUCCESS;
-		goto finish;
-	}
-
-	if (populate_mount_list(config.ignore_mounts, &mounts)) {
-		fprintf(stderr, "Failed to parse ignore_mounts entries\n");
-		rc = CLI_EXIT_INTERNAL;
-		goto finish;
-	}
-
-	if (mounts.first == NULL) {
-		printf("No ignore_mounts entries configured\n");
-		rc = CLI_EXIT_SUCCESS;
-		goto finish;
-	}
-
-	/* Build a fast lookup tree of MIME types associated with %languages. */
-	if (load_language_mimes(&languages, &languages_path)) {
-		fprintf(stderr,
-			"Unable to load %%languages definitions from %s\n",
-			languages_path);
-		rc = CLI_EXIT_RULE_FILTER;
-		goto finish;
-	}
-
-	/* Initialize libmagic once so nftw() callbacks can reuse it. */
-	file_init();
-	file_ready = 1;
-	scan_state.languages = &languages;
-
-	/* Walk each ignore_mounts entry and flag suspicious MIME matches. */
-	for (list_item_t *lptr = mounts.first; lptr; lptr = lptr->next) {
-		int scan_rc = scan_mount_entry(lptr->index, &suspicious_total,
-					       override ? 1 : 0);
-		if (scan_rc) {
-			errors = 1;
-			if (rc == CLI_EXIT_SUCCESS)
-				rc = scan_rc;
-		}
-	}
-
-	if (errors == 0 && suspicious_total == 0)
-		rc = CLI_EXIT_SUCCESS;
-
-finish:
-	if (file_ready)
-		file_close();
-	list_empty(&mounts);
-	free_language_mimes(&languages);
-	scan_state.languages = NULL;
-	scan_state.count = NULL;
-	scan_state.had_error = 0;
-	reset_config();
-	if (suspicious_total > 0)
-		return CLI_EXIT_GENERIC;
-	if (errors)
-		return rc;
-	return rc;
 }
 
 // Returns 0 = everything is OK, 1 = there is a problem
@@ -1284,7 +828,7 @@ static int check_trustdb(void)
 			(char *) entry->path.mv_data);
 		snprintf(data, sizeof(data), "%.*s", (int) entry->data.mv_size,
 			(char *) entry->data.mv_data);
-		if (sscanf(data, DATA_FORMAT, &tsource, &size, sha) != 3) {
+		if (sscanf(data, DATA_FORMAT_IN, &tsource, &size, sha) != 3) {
 			fprintf(stderr, "%s data entry is corrupted\n", path);
 			continue;
 		}
@@ -1379,89 +923,299 @@ next:
 	return CLI_EXIT_SUCCESS;
 }
 
-static int do_status_report(void)
+/*
+ * confirm_metric_reset - ask before sending a SIGUSR1 reset intent.
+ * Returns 1 when the caller confirms, 0 otherwise.
+ */
+static int confirm_metric_reset(void)
 {
-	const char *reason = "no pid file";
+	char answer[8];
 
-	fd_fgets_state_t *st = fd_fgets_init();
-	if (!st)
-		return CLI_EXIT_INTERNAL;
+	fprintf(stderr,
+		"Request runtime metrics reset with this metrics report? [y/N] ");
+	fflush(stderr);
+	if (fgets(answer, sizeof(answer), stdin) == NULL)
+		return 0;
 
-	// open pid file
-	int pidfd = open(pidfile, O_RDONLY);
+	return answer[0] == 'y' || answer[0] == 'Y';
+}
+
+/*
+ * check_metric_reset_strategy - verify reset intent against on-disk config.
+ * @reset_metrics: reset intent flag to clear when manual reset is unlikely.
+ * Returns nothing.
+ */
+static void check_metric_reset_strategy(int *reset_metrics)
+{
+	conf_t disk_config;
+	const char *strategy;
+
+	if (!*reset_metrics)
+		return;
+
+	memset(&disk_config, 0, sizeof(disk_config));
+	set_message_mode(MSG_STDERR, DBG_NO);
+	if (load_daemon_config(&disk_config)) {
+		fprintf(stderr,
+			"Unable to verify reset_strategy in %s; sending a "
+			"plain --check-metrics request.\n", CONFIG_FILE);
+		fprintf(stderr,
+			"The daemon's active setting may differ from the "
+			"on-disk configuration.\n");
+		*reset_metrics = 0;
+		free_daemon_config(&disk_config);
+		set_message_mode(MSG_QUIET, DBG_NO);
+		return;
+	}
+	strategy = lookup_reset_strategy(disk_config.reset_strategy);
+
+	if (disk_config.reset_strategy != RESET_MANUAL) {
+		fprintf(stderr,
+			"On-disk reset_strategy is %s, not manual; "
+			"--reset-metrics appears unable to reset metrics.\n",
+			strategy ? strategy : "unknown");
+		fprintf(stderr,
+			"Sending a plain --check-metrics request. The daemon's "
+			"active setting may differ until config is reloaded.\n");
+		*reset_metrics = 0;
+	}
+
+	free_daemon_config(&disk_config);
+	set_message_mode(MSG_QUIET, DBG_NO);
+}
+
+/*
+ * send_state_report_signal - request a report from fapolicyd.
+ * @pid: daemon PID to signal.
+ * @intent: report intent to send.
+ * @reason: error text buffer.
+ * @reason_len: size of @reason.
+ * Returns 0 on success, non-zero on failure.
+ */
+static int send_state_report_signal(unsigned int pid, report_intent_t intent,
+		char *reason, size_t reason_len)
+{
+	union sigval value;
+
+	value.sival_int = intent;
+	if (sigqueue(pid, SIGUSR1, value)) {
+		snprintf(reason, reason_len, "signal failed: %s",
+			 strerror(errno));
+		return 1;
+	}
+	return 0;
+}
+
+/*
+ * send_timing_signal - send a SIGUSR1 timing intent to fapolicyd.
+ * @pid: daemon PID to signal.
+ * @intent: timing intent to send.
+ * @reason: error text buffer.
+ * @reason_len: size of @reason.
+ * Returns 0 on success, non-zero on failure.
+ */
+static int send_timing_signal(unsigned int pid, report_intent_t intent,
+		char *reason, size_t reason_len)
+{
+	union sigval value;
+
+	value.sival_int = intent;
+	if (sigqueue(pid, SIGUSR1, value)) {
+		snprintf(reason, reason_len, "signal failed: %s",
+			 strerror(errno));
+		return 1;
+	}
+	return 0;
+}
+
+/*
+ * get_daemon_pid - read and validate the fapolicyd pid file.
+ * @pid: output pid on success.
+ * @reason: error text buffer.
+ * @reason_len: size of @reason.
+ * Returns 0 on success, non-zero on failure.
+ */
+static int get_daemon_pid(unsigned int *pid, char *reason, size_t reason_len)
+{
+	fd_fgets_state_t *st;
+	int pidfd;
+
+	st = fd_fgets_init();
+	if (!st) {
+		snprintf(reason, reason_len, "internal allocation failure");
+		return 1;
+	}
+
+	pidfd = open(pidfile, O_RDONLY);
 	if (pidfd >= 0) {
 		char pid_buf[16];
 
-		// read contents
 		if (fd_fgets_r(st, pid_buf, sizeof(pid_buf), pidfd)) {
-			int rpt_fd;
-			unsigned int pid, tries = 0;
 			char exe_buf[64];
 
-			// convert to integer
 			errno = 0;
-			pid = strtoul(pid_buf, NULL, 10);
+			*pid = strtoul(pid_buf, NULL, 10);
 			if (errno) {
-				reason = "bad pid in pid file";
+				snprintf(reason, reason_len,
+					 "bad pid in pid file");
 				goto err_out;
 			}
-
-			// verify it really is fapolicyd
-			if (get_program_from_pid(pid,
-					sizeof(exe_buf), exe_buf) == NULL) {
-				reason = "can't read proc file";
+			if (get_program_from_pid(*pid, sizeof(exe_buf),
+					exe_buf) == NULL) {
+				snprintf(reason, reason_len,
+					 "can't read proc file");
 				goto err_out;
 			}
 			if (strcmp(basename(exe_buf), "fapolicyd")) {
-				reason = "pid file doesn't point to fapolicyd";
+				snprintf(reason, reason_len,
+					 "pid file doesn't point to fapolicyd");
 				goto err_out;
 			}
+			close(pidfd);
+			fd_fgets_destroy(st);
+			return 0;
+		}
+		snprintf(reason, reason_len, "unreadable pid file");
+	} else
+		snprintf(reason, reason_len, "no pid file");
 
-			// delete the old report
-			unlink(STAT_REPORT);
-
-			// send the signal for the report
-			kill(pid, SIGUSR1);
-
-			// Access a file to provoke a response
-			int fd = open(CONFIG_FILE, O_RDONLY);
-			if (fd >= 0)
-				close(fd);
-
-retry:
-			// wait for it
-			sleep(1);
-
-			// display the report
-			rpt_fd = open(STAT_REPORT, O_RDONLY);
-			if (rpt_fd < 0) {
-				if (tries < 25) {
-					tries++;
-					goto retry;
-				} else {
-					reason = "timed out waiting for report";
-					goto err_out;
-				}
-			}
-			fd_fgets_clear_r(st);
-			do {
-				char buf[80];
-				if (fd_fgets_r(st, buf, sizeof(buf), rpt_fd))
-					write(1, buf, strlen(buf));
-			} while (!fd_fgets_eof_r(st));
-			close(rpt_fd);
-		} else
-			reason = "can't read pid file";
-		close(pidfd);
-		fd_fgets_destroy(st);
-		return CLI_EXIT_SUCCESS;
-	}
 err_out:
-	fd_fgets_destroy(st);
 	if (pidfd >= 0)
 		close(pidfd);
-	printf("Can't find fapolicyd: %s\n", reason);
-	return CLI_EXIT_DAEMON_IPC;
+	fd_fgets_destroy(st);
+	return 1;
+}
+
+/*
+ * display_report_file - wait for a daemon report and write it to stdout.
+ * @path: report path to read.
+ * @reason: output error reason on failure.
+ * Returns 0 on success, non-zero on timeout or I/O failure.
+ */
+static int display_report_file(const char *path, const char **reason)
+{
+	fd_fgets_state_t *st;
+	unsigned int tries = 0;
+	int rpt_fd;
+
+	st = fd_fgets_init();
+	if (!st) {
+		*reason = "internal allocation failure";
+		return 1;
+	}
+
+retry:
+	sleep(1);
+
+	rpt_fd = open(path, O_RDONLY);
+	if (rpt_fd < 0) {
+		if (tries < 25) {
+			tries++;
+			goto retry;
+		}
+		*reason = "timed out waiting for report";
+		fd_fgets_destroy(st);
+		return 1;
+	}
+
+	fd_fgets_clear_r(st);
+	do {
+		char buf[80];
+
+		if (fd_fgets_r(st, buf, sizeof(buf), rpt_fd))
+			write(1, buf, strlen(buf));
+	} while (!fd_fgets_eof_r(st));
+
+	close(rpt_fd);
+	fd_fgets_destroy(st);
+	return 0;
+}
+
+/*
+ * do_timing_control - request a manual decision timing control action.
+ * @intent: timing intent to send.
+ * Returns a CLI_EXIT_* value.
+ */
+static int do_timing_control(report_intent_t intent)
+{
+	const char *reason;
+	unsigned int pid;
+	char signal_reason[80];
+
+	if (get_daemon_pid(&pid, signal_reason, sizeof(signal_reason))) {
+		printf("Can't find fapolicyd: %s\n", signal_reason);
+		return CLI_EXIT_DAEMON_IPC;
+	}
+
+	if (intent == REPORT_INTENT_TIMING_STOP)
+		unlink(TIMING_REPORT);
+
+	if (send_timing_signal(pid, intent, signal_reason,
+			       sizeof(signal_reason))) {
+		printf("Can't signal fapolicyd: %s\n", signal_reason);
+		return CLI_EXIT_DAEMON_IPC;
+	}
+
+	if (intent == REPORT_INTENT_TIMING_ARM)
+		printf("Decision timing start requested\n");
+	else if (display_report_file(TIMING_REPORT, &reason)) {
+		printf("Can't read decision timing report: %s\n", reason);
+		return CLI_EXIT_DAEMON_IPC;
+	}
+
+	return CLI_EXIT_SUCCESS;
+}
+
+/*
+ * do_status_report - request and display a daemon report.
+ * @intent: report intent to send.
+ * @reset_metrics: non-zero when the user requested a metrics reset.
+ * Returns a CLI_EXIT_* value.
+ */
+static int do_status_report(report_intent_t intent, int reset_metrics)
+{
+	const char *reason = "no pid file";
+	const char *report_path;
+	unsigned int pid;
+	char signal_reason[80];
+	int fd;
+
+	if (get_daemon_pid(&pid, signal_reason, sizeof(signal_reason))) {
+		printf("Can't find fapolicyd: %s\n", signal_reason);
+		return CLI_EXIT_DAEMON_IPC;
+	}
+
+	check_metric_reset_strategy(&reset_metrics);
+	if (reset_metrics && !assume_yes && !confirm_metric_reset())
+		return CLI_EXIT_NOOP;
+	if (reset_metrics)
+		intent = REPORT_INTENT_RESET_METRICS;
+	else if (intent == REPORT_INTENT_RESET_METRICS)
+		intent = REPORT_INTENT_METRICS;
+	report_path = intent == REPORT_INTENT_STATUS ?
+		STAT_REPORT : METRICS_REPORT;
+
+	// delete the old report
+	unlink(report_path);
+
+	// send the signal for the report
+	if (send_state_report_signal(pid, intent, signal_reason,
+				     sizeof(signal_reason))) {
+		printf("Can't signal fapolicyd: %s\n", signal_reason);
+		return CLI_EXIT_DAEMON_IPC;
+	}
+
+	// Access a file to provoke a response
+	fd = open(CONFIG_FILE, O_RDONLY);
+	if (fd >= 0)
+		close(fd);
+
+	if (display_report_file(report_path, &reason)) {
+		printf("Can't read daemon report: %s\n", reason);
+		return CLI_EXIT_DAEMON_IPC;
+	}
+
+	return CLI_EXIT_SUCCESS;
 }
 
 #ifdef HAVE_LIBRPM
@@ -1496,6 +1250,15 @@ int main(int argc, char * const argv[])
 			verbose = true;
 			continue;
 		}
+		if (strcmp(argv[i], "--lint") == 0) {
+			lint_rules = true;
+			continue;
+		}
+		if (strcmp(argv[i], "--yes") == 0 ||
+		    strcmp(argv[i], "-y") == 0) {
+			assume_yes = true;
+			continue;
+		}
 		args[arg_count++] = argv[i];
 	}
 	args[arg_count] = NULL;
@@ -1503,28 +1266,37 @@ int main(int argc, char * const argv[])
 	if (arg_count == 1) {
 		fprintf(stderr, "Too few arguments\n\n");
 		fprintf(stderr, "%s", usage);
-	return CLI_EXIT_USAGE;
+		return CLI_EXIT_USAGE;
 	}
 
 	optind = 1;
 
 	/* Run getopt_long on the sanitized copy so command parsing behaves
 	 * exactly as before --verbose was introduced. */
-	opt = getopt_long(arg_count, (char * const *)args, "Ddf:ht:lur",
+	opt = getopt_long(arg_count, (char * const *)args, "Ddf:ht:lury",
 				 long_opts, &option_index);
+
+	if (assume_yes && opt != 11)
+		goto args_err;
 
 	switch (opt) {
 	case 'd':
+		if (lint_rules)
+			goto args_err;
 		if (arg_count > 2)
 			goto args_err;
 		rc = do_delete_db();
 		break;
 	case 'D':
+		if (lint_rules)
+			goto args_err;
 		if (arg_count > 2)
 			goto args_err;
 		rc = do_dump_db();
 		break;
 	case 'f':
+		if (lint_rules)
+			goto args_err;
 		if (arg_count > 7)
 			goto args_err;
 		// fapolicyd-cli, -f, | operation, path ...
@@ -1532,25 +1304,35 @@ int main(int argc, char * const argv[])
 		rc = do_manage_files(arg_count-2, args+2);
 		break;
 	case 'h':
+		if (lint_rules)
+			goto args_err;
 		printf("%s", usage);
 		rc = CLI_EXIT_SUCCESS;
 		break;
 	case 't':
+		if (lint_rules)
+			goto args_err;
 		if (arg_count > 3)
 			goto args_err;
 		rc = do_ftype(optarg);
 		break;
 	case 'l':
+		if (lint_rules)
+			goto args_err;
 		if (arg_count > 2)
 			goto args_err;
 		rc = do_list();
 		break;
 	case 'u':
+		if (lint_rules)
+			goto args_err;
 		if (arg_count > 2)
 			goto args_err;
 		rc = do_reload(DB);
 		break;
 	case 'r':
+		if (lint_rules)
+			goto args_err;
 		if (arg_count > 2)
 			goto args_err;
 		rc = do_reload(RULES);
@@ -1559,6 +1341,8 @@ int main(int argc, char * const argv[])
 	// Now the pure long options
 	case 1: { // --check-config
 
+		if (lint_rules)
+			goto args_err;
 		if (arg_count > 2)
 			goto args_err;
 		set_message_mode(MSG_STDERR, DBG_YES);
@@ -1574,31 +1358,49 @@ int main(int argc, char * const argv[])
 		} }
 		break;
 	case 2: // --check-watch_fs
+		if (lint_rules)
+			goto args_err;
 		if (arg_count > 2)
 			goto args_err;
 		return check_watch_fs();
 		break;
 	case 3: // --check-trustdb
+		if (lint_rules)
+			goto args_err;
 		if (arg_count > 2)
 			goto args_err;
 		return check_trustdb();
 		break;
 	case 4: // --check-status
+		if (lint_rules)
+			goto args_err;
 		if (arg_count > 2)
 			goto args_err;
-		return do_status_report();
+		return do_status_report(REPORT_INTENT_STATUS, 0);
 		break;
 	case 5: // --check-path
+		if (lint_rules)
+			goto args_err;
 		if (arg_count > 2)
 			goto args_err;
 		return check_path();
 		break;
 
+	case 14: // --check-metrics
+		if (lint_rules)
+			goto args_err;
+		if (arg_count > 2)
+			goto args_err;
+		return do_status_report(REPORT_INTENT_METRICS, 0);
+		break;
+
 	case 7: { // --check-ignore_mounts
 		const char *override = optarg;
 
+		if (lint_rules)
+			goto args_err;
 		if (override == NULL && optind < arg_count &&
-						argv[optind][0] != '-')
+						args[optind][0] != '-')
 			override = args[optind++];
 		if (optind < arg_count)
 			goto args_err;
@@ -1606,8 +1408,49 @@ int main(int argc, char * const argv[])
 		}
 		break;
 
+	case 9: { // --check-rules
+		const char *path = optarg;
+
+		if (path == NULL && optind < arg_count &&
+						args[optind][0] != '-')
+			path = args[optind++];
+		if (optind < arg_count)
+			goto args_err;
+		return check_rules_file(path, lint_rules);
+		}
+		break;
+
+	case 10:
+		goto args_err;
+
+	case 11: // --reset-metrics
+		if (lint_rules)
+			goto args_err;
+		if (arg_count > 2)
+			goto args_err;
+		return do_status_report(REPORT_INTENT_RESET_METRICS, 1);
+
+	case 12: // --timing-start
+		if (lint_rules)
+			goto args_err;
+		if (arg_count > 2)
+			goto args_err;
+		return do_timing_control(REPORT_INTENT_TIMING_ARM);
+
+	case 13: // --timing-stop
+		if (lint_rules)
+			goto args_err;
+		if (arg_count > 2)
+			goto args_err;
+		return do_timing_control(REPORT_INTENT_TIMING_STOP);
+
+	case 'y':
+		goto args_err;
+
 #ifdef HAVE_LIBRPM
 	case 6: { // --test-filter
+		if (lint_rules)
+			goto args_err;
 		if (arg_count > 3)
 			goto args_err;
 		return do_test_filter(optarg);
@@ -1625,4 +1468,3 @@ args_err:
 	fprintf(stderr, "%s", usage);
 	return CLI_EXIT_USAGE;
 }
-

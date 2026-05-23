@@ -41,7 +41,7 @@ trap 'rm -f ${TmpRules}; exit 1' HUP INT QUIT PIPE TERM
 try_load() {
 	pid=$(pidof fapolicyd)
 	if [ $LoadRules -eq 1 ] && [ "x$pid" != "x" ] ; then
-		kill -HUP "$pid"
+		kill -HUP $pid
 		RETVAL=$?
 	fi
 }
@@ -96,6 +96,15 @@ BEGIN   {
 END     {
         for (i = 0; i < rest; i++) { printf "%s\n", rules[i]; }
 }' >> "${TmpRules}"
+
+fapolicyd-cli --check-rules "${TmpRules}"
+err=$?
+if [ $err -ne 0 ]; then
+    echo "Rules file content:"
+    cat -n "${TmpRules}"
+    rm -f "${TmpRules}"
+    exit $err
+fi
 
 # If the same then quit
 cmp -s "${TmpRules}" ${DestinationFile} > /dev/null 2>&1

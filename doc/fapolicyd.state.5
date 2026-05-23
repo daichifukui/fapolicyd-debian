@@ -1,0 +1,246 @@
+.TH "FAPOLICYD.STATE" "5" "May 2026" "Red Hat" "File Formats"
+.SH NAME
+fapolicyd.state \- fapolicyd runtime state report file
+.SH DESCRIPTION
+The
+.I /run/fapolicyd/fapolicyd.state
+file contains the most recent daemon state report requested through
+.BR fapolicyd-cli\ --check-status
+or periodic interval reporting.
+.PP
+The state report answers whether the daemon is healthy and configured as
+expected. Runtime counters, rule hit counts, cache effectiveness metrics,
+attribute lookup tables, and queue/defer activity are reported in
+.IR /run/fapolicyd/fapolicyd.metrics .
+Each field is printed as a
+.I name: value
+line. Section headers end in a colon.
+.SH STATE REPORT
+.SS Operating mode
+.TP
+.B Permissive
+Whether the daemon is running in permissive mode. In permissive mode, policy
+denials are reported as denied decisions, but the response sent to the kernel
+allows access.
+.TP
+.B Integrity
+The configured file integrity mode used for trust checks.
+.TP
+.B reset_strategy
+The active metrics reset strategy:
+.B never
+keeps metrics growing for the daemon lifetime,
+.B auto
+resets timer-generated metrics reports, and
+.B manual
+allows privileged signal-generated reset requests such as
+.BR fapolicyd-cli\ --reset-metrics .
+.TP
+.B Timing collection mode
+The configured timing collection control mode.
+.TP
+.B Timing collection armed
+Whether a manual timing run is currently active.
+.TP
+.B Timing collection last start time
+The wall-clock time of the last successful timing start request, or
+.B never
+when timing has not been started.
+.TP
+.B Timing collection last stop time
+The wall-clock time of the last successful timing stop request, or
+.B never
+when timing has not been stopped.
+.TP
+.B Ruleset generation
+The current in-memory ruleset generation. This value increments each time a
+fully validated ruleset is published by the daemon.
+.SS Headline activity
+.TP
+.B Allowed accesses
+The number of policy decisions that allowed access.
+.TP
+.B Denied accesses
+The number of policy decisions that denied access. In permissive mode these
+decisions are still counted as denials even though the daemon permits kernel
+access.
+.SS Resource configuration
+.TP
+.B CPU cores
+The number of online processor cores reported by the system.
+.TP
+.B q_size
+The configured size of the internal event queue.
+.TP
+.B Subject defer array size
+The number of preallocated entries available for subject-slot deferral.
+.TP
+.B Subject cache size
+The configured number of entries in the subject cache.
+.TP
+.B Object cache size
+The configured number of entries in the object cache.
+.TP
+.B Trust database max pages
+The configured maximum LMDB page count for the trust database.
+.SS Resource utilization
+.TP
+.B Trust database pages in use
+The number and percentage of LMDB pages currently used by the trust database.
+.TP
+.B Subject slots in use
+The number and percentage of subject cache slots currently occupied.
+.TP
+.B Object slots in use
+The number and percentage of object cache slots currently occupied.
+.TP
+.B glibc arena (total memory) is
+The current total glibc heap arena size in KiB, followed by the value from the
+previous report. This field is printed only when the daemon is built with
+.BR mallinfo2 (3)
+support.
+.TP
+.B glibc uordblks (in use memory) is
+The current allocated heap memory in KiB, followed by the value from the
+previous report. This field is printed only when
+.BR mallinfo2 (3)
+support is available.
+.TP
+.B glibc fordblks (total free space) is
+The current free heap memory in KiB, followed by the value from the previous
+report. This field is printed only when
+.BR mallinfo2 (3)
+support is available.
+.SS Health indicators
+Any non-zero counter in this section warrants investigation.
+.TP
+.B Kernel queue overflow
+The number of
+.B FAN_Q_OVERFLOW
+events reported by the kernel. A non-zero value means kernel fanotify events
+were lost before the daemon could process them.
+.TP
+.B Filesystem errors
+The number of
+.B FAN_FS_ERROR
+events reported by the kernel. These are filesystem health events, not policy
+decisions.
+.TP
+.B Filesystem error last status
+Parser status for the most recent
+.B FAN_FS_ERROR
+event:
+.B none ,
+.B ok ,
+.B missing_error_record ,
+or
+.B malformed .
+.TP
+.B Filesystem error last seen
+The wall-clock time of the most recent
+.B FAN_FS_ERROR
+event, or
+.B never
+when no filesystem error has been reported.
+.TP
+.B Filesystem error last errno
+The errno-style error code from the most recent parseable filesystem error
+event.
+.TP
+.B Filesystem error last suppressed count
+The kernel-reported count of additional filesystem errors suppressed behind
+the most recent error notification.
+.TP
+.B Reply errors
+The number of failed or short writes when sending fanotify permission responses
+back to the kernel.
+.TP
+.B Subject defer fallbacks
+The number of times the defer array was full and fapolicyd fell back to the
+historical subject cache eviction behavior.
+.TP
+.B Early subject cache evictions
+The number of subject cache entries evicted before process startup state was
+complete.
+.TP
+.B Subject BUILDING tracer evictions
+The number of BUILDING subject cache entries evicted because the owning process
+was traced and could hold the slot indefinitely.
+.TP
+.B Subject BUILDING stale evictions
+The number of BUILDING subject cache entries evicted because their startup
+state stayed incomplete past the bounded stale window.
+.TP
+.B Subject defer oldest age
+The age of the oldest currently deferred subject event, formatted with a
+human-readable unit such as
+.B ms
+or
+.BR s .
+.TP
+.B Failure action queue_full (observe)
+Number of times the internal userspace event queue was full.
+.TP
+.B Failure action kernel_queue_overflow (observe)
+Number of kernel fanotify queue overflow events.
+.TP
+.B Failure action worker_stall (observe)
+Number of decision worker stall detections.
+.TP
+.B Failure action rule_reload_failure (observe)
+Number of rule reload failures. A failed transactional reload preserves the
+previous published policy when one exists.
+.TP
+.B Failure action trust_reload_failure (observe)
+Number of trust database reload failures.
+.TP
+.B Failure action response_write_failure (observe)
+Number of failed or incomplete fanotify response writes to the kernel.
+.TP
+.B Failure action fanotify_filesystem_error (observe)
+Number of
+.B FAN_FS_ERROR
+filesystem health events reported by the kernel.
+.SS Watched mounts
+.TP
+.B watching mount
+One line is printed for each mount point currently marked for fanotify
+monitoring.
+.SH NOTES
+.B Allowed accesses ,
+.B Denied accesses ,
+.B Ruleset generation ,
+.B Subject defer fallbacks ,
+.B Early subject cache evictions ,
+.B Subject BUILDING tracer evictions ,
+and
+.B Subject BUILDING stale evictions
+intentionally appear in both state and metrics reports. In the state report
+they provide health and activity context; in the metrics report they describe
+the current counter window.
+.PP
+Metrics resets affect counters in the metrics report. Static configuration,
+current utilization snapshots, watched mounts, and health indicators are not
+reset by
+.BR fapolicyd-cli\ --reset-metrics .
+.SH FILES
+.TP
+.I /run/fapolicyd/fapolicyd.state
+Runtime state report file.
+.TP
+.I /run/fapolicyd/fapolicyd.metrics
+Runtime metrics report file.
+.TP
+.I /run/fapolicyd/fapolicyd.timing
+Manual decision timing report written when a privileged stop request ends an
+armed timing run, when a stop request finds timing unarmed, or when timing
+collection stops to avoid counter overflow.
+.SH SEE ALSO
+.BR fapolicyd (8),
+.BR fapolicyd-cli (8),
+.BR fapolicyd.conf (5),
+.BR fapolicyd.metrics (5),
+.BR fapolicyd.rules (5),
+.BR fapolicyd.timing (5),
+and
+.BR fapolicyd.trust (5).

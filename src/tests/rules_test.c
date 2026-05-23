@@ -6,7 +6,8 @@
 * This harness exercises the rule parser and evaluator for:
 *   1. direct values and %set references
 *   2. rule_evaluate() subject/object matching
-*   3. error paths: undefined sets and type mismatches
+*   3. error paths: undefined sets, type mismatches, and mixed
+*      valid/invalid same-side attributes
 *
 * Valid rules live in src/tests/fixtures/rules-valid.rules.  Each line is
 * fed through rules_append() to mimic fagenrules processing.  Negative
@@ -68,6 +69,34 @@ static const struct err_case errors[] = {
 	  "allow perm=any all : path=%nums",
 	  NULL },
 	"SIGNED set nums to the STRING attribute"
+	},
+	{
+	{ "%strs=wheel,staff",
+	  "allow perm=any gid=%strs : path=/bin/ls",
+	  NULL },
+	"cannot assign %strs which has STRING type to gid (UNSIGNED expected)"
+	},
+	{
+	{ "%dupe=1,2",
+	  "%dupe=3,4",
+	  NULL },
+	"set dupe was already defined!"
+	},
+	{
+	{ "allow auid=1000 uid=-1 path=/bin/ls", NULL },
+	"negative value -1 not allowed for uid"
+	},
+	{
+	{ "allow auid=1000 path=/bin/ls trust=2", NULL },
+	"trust can be set to 1 or 0"
+	},
+	{
+	{ "allow perm=any auid=1000 uid=-1 : path=/bin/ls", NULL },
+	"negative value -1 not allowed for uid"
+	},
+	{
+	{ "allow perm=any auid=1000 : path=/bin/ls trust=2", NULL },
+	"trust can be set to 1 or 0"
 	}
 };
 
@@ -123,8 +152,8 @@ static void prep_event(event_t *e, unsigned int auid, const char *path)
 	if (!e->s || !e->o)
 		error(1, errno, "malloc failed");
 
-	subject_create(e->s);
-	object_create(e->o);
+	if (subject_create(e->s) || object_create(e->o))
+		error(1, errno, "event array allocation failed");
 
 	e->s->info = calloc(1, sizeof(struct proc_info));
 	if (!e->s->info)
@@ -139,6 +168,44 @@ static void prep_event(event_t *e, unsigned int auid, const char *path)
 		error(1, errno, "strdup failed");
 	if (object_add(e->o, &oattr))
 		error(1, 0, "object_add failed");
+	e->type = 0;
+}
+
+/*
+* prep_macro_event - build an event with explicit subject/object paths
+*
+* e:   event to populate
+* exe: subject executable path
+* obj: object path
+*
+* Returns: none
+*/
+static void prep_macro_event(event_t *e, const char *exe, const char *obj)
+{
+	e->s = malloc(sizeof(s_array));
+	e->o = malloc(sizeof(o_array));
+	if (!e->s || !e->o)
+		error(1, errno, "malloc failed");
+
+	if (subject_create(e->s) || object_create(e->o))
+		error(1, errno, "event array allocation failed");
+
+	e->s->info = calloc(1, sizeof(struct proc_info));
+	if (!e->s->info)
+		error(1, errno, "calloc failed");
+
+	subject_attr_t exe_attr = { .type = EXE, .str = strdup(exe) };
+	if (!exe_attr.str)
+		error(1, errno, "strdup failed");
+	if (subject_add(e->s, &exe_attr))
+		error(1, 0, "subject_add failed");
+
+	object_attr_t path_attr = { .type = PATH, .o = strdup(obj) };
+	if (!path_attr.o)
+		error(1, errno, "strdup failed");
+	if (object_add(e->o, &path_attr))
+		error(1, 0, "object_add failed");
+
 	e->type = 0;
 }
 
@@ -201,11 +268,9 @@ int main(void)
 	set_message_mode(MSG_STDERR, DBG_NO);
 
 	/* positive path using fixture file */
-	if (init_attr_sets())
-		error(1, 0, "init_attr_sets failed");
-	rules_create(&l);
+	if (rules_create(&l))
+		error(1, 0, "rules_create failed");
 	load_fixture(VALID_RULES, &l);
-	rules_regen_sets(&l);
 
 	prep_event(&e, 1000, "/bin/ls");
 	if (evaluate(&l, &e) != ALLOW)
@@ -233,33 +298,72 @@ int main(void)
 	free_event(&e);
 
 	rules_clear(&l);
-	destroy_attr_sets();
+
+	/* macro keyword matching on dir attributes */
+	if (rules_create(&l))
+		error(1, 0, "rules_create failed");
+
+	rc = append_capture(&l, "allow perm=any dir=execdirs : all", 1,
+		err, sizeof(err));
+	if (rc)
+		error(1, 0, "execdirs subject rule parse failed: %s", err);
+
+	rc = append_capture(&l, "allow perm=any all : dir=systemdirs", 2,
+		err, sizeof(err));
+	if (rc)
+		error(1, 0, "systemdirs object rule parse failed: %s", err);
+
+	prep_macro_event(&e, "/usr/bin/bash", "/tmp/xx");
+	if (evaluate(&l, &e) != ALLOW)
+		error(1, 0, "execdirs macro subject match failed");
+	free_event(&e);
+
+	prep_macro_event(&e, "/opt/my-tool", "/etc/hosts");
+	if (evaluate(&l, &e) != ALLOW)
+		error(1, 0, "systemdirs macro object match failed");
+	free_event(&e);
+
+	prep_macro_event(&e, "/opt/my-tool", "/var/tmp/xx");
+	if (evaluate(&l, &e) != NO_OPINION)
+		error(1, 0, "unexpected macro match");
+	free_event(&e);
+
+	rules_clear(&l);
+
+	/* duplicate inline string values should remain harmless */
+	if (rules_create(&l))
+		error(1, 0, "rules_create failed");
+
+	rc = append_capture(&l,
+		"allow perm=any all : path=/bin/ls,/bin/ls", 1,
+		err, sizeof(err));
+	if (rc)
+		error(1, 0, "inline duplicate string rejected: %s", err);
+
+	rules_clear(&l);
 
 	/* negative parsing scenarios */
 	for (i = 0; i < sizeof(errors)/sizeof(errors[0]); i++) {
 		const struct err_case *c = &errors[i];
 
-		if (init_attr_sets())
-			error(1, 0, "init_attr_sets failed");
-		rules_create(&l);
+		if (rules_create(&l))
+			error(1, 0, "rules_create failed");
 
 		for (j = 0; c->lines[j]; j++) {
 			rc = append_capture(&l, c->lines[j], j + 1,
 				err, sizeof(err));
-			if (c->lines[j + 1] == NULL) {
-				if (rc == 0)
-					error(1, 0, "error case %u accepted", i);
-			if (strstr(err, c->expect) == NULL)
-				error(1, 0, "case %u message: %s", i, err);
-			} else if (rc) {
-				error(1, 0, "setup line %u failed: %s", j, err);
-			}
+				if (c->lines[j + 1] == NULL) {
+					if (rc == 0)
+						error(1, 0, "error case %u accepted", i);
+					if (strstr(err, c->expect) == NULL)
+						error(1, 0, "case %u message: %s", i, err);
+				} else if (rc) {
+					error(1, 0, "setup line %u failed: %s", j, err);
+				}
 		}
 
 		rules_clear(&l);
-		destroy_attr_sets();
 	}
 
 	return 0;
 }
-
