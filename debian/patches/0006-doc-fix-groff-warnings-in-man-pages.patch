@@ -1,0 +1,44 @@
+From: Fukui Daichi <a.dog.will.talk@akane.waseda.jp>
+Subject: doc: fix groff warnings in man pages
+Forwarded: https://github.com/linux-application-whitelisting/fapolicyd/pull/412
+Last-Update: 2026-05-30
+
+Address Lintian `groff-message` warnings triggered by the packaged man pages,
+specifically `name 'b' not defined` and `cannot select font 'C'` errors.
+
+---
+ doc/fapolicyd.conf.5  | 4 +---
+ doc/fapolicyd.rules.5 | 2 +-
+ 2 files changed, 2 insertions(+), 4 deletions(-)
+
+diff --git a/doc/fapolicyd.conf.5 b/doc/fapolicyd.conf.5
+index a3448e1..734db12 100644
+--- a/doc/fapolicyd.conf.5
++++ b/doc/fapolicyd.conf.5
+@@ -154,9 +154,7 @@ Ensure each mount is truly \fIdata\-only\fR and is mounted with \fBnoexec\fR.
+ .IP \[bu]
+ Run the advisory check:
+ .nf
+-\f[C]
+-fapolicyd-cli --check-ignore_mounts[=MOUNT]
+-\f[R]
++.B fapolicyd-cli --check-ignore_mounts[=MOUNT]
+ .fi
+ to verify the mount exists, confirm \fBnoexec\fR, and scan for files matching the \fB%languages\fR macro. The command reports findings and returns a non\-zero status when potentially executable content is detected.
+ .IP \[bu]
+diff --git a/doc/fapolicyd.rules.5 b/doc/fapolicyd.rules.5
+index ec0b697..05ecef8 100644
+--- a/doc/fapolicyd.rules.5
++++ b/doc/fapolicyd.rules.5
+@@ -151,7 +151,7 @@ Set is a named group of values of the same type. Fapolicyd internally distinguis
+ .SS SETS EXAMPLES
+ .nf
+ .B # definition
+-.b # string set
++.B # string set
+ .B %python=/usr/bin/python2.7,/usr/bin/python3.6
+ .B allow exe=%python : all trust=1
+ .B #
+-- 
+2.43.0
+
