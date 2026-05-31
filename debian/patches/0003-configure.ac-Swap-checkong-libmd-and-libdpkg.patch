@@ -38,7 +38,7 @@ diff --git a/configure.ac b/configure.ac
 index 0240291..c928563 100644
 --- a/configure.ac
 +++ b/configure.ac
-@@ -144,9 +144,9 @@ AS_HELP_STRING([--with-deb],[Use the deb database as a trust source]),
+@@ -189,9 +189,9 @@
  use_deb=$withval,use_deb=no)
  
  if test x$use_deb = xyes ; then
