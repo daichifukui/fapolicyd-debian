@@ -36,16 +36,26 @@
 #include <sys/timerfd.h>
 #include <stdbool.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <ctype.h>
+#include <time.h>
+#include "attr-lookup-metrics.h"
 #include "conf.h"
+#include "decision-defer.h"
+#include "decision-timing.h"
+#include "failure-action.h"
+#include "fanotify-fs-error.h"
 #include "policy.h"
 #include "event.h"
+#include "escape.h"
 #include "message.h"
 #include "queue.h"
 #include "mounts.h"
-#include "paths.h"
+#include "state-report.h"
 
 #define FANOTIFY_BUFFER_SIZE 8192
+#define KERNEL_OVERFLOW_LOG_INTERVAL 60
+#define DEFER_RECHECK_INTERVAL_SEC 1
 
 // External variables
 extern atomic_bool stop, run_stats;
@@ -54,6 +64,9 @@ extern conf_t config;
 // Local variables
 static pid_t our_pid;
 static struct queue *q = NULL;
+static struct queue_metrics last_queue_metrics;
+static struct decision_defer_queue defer_queue;
+static struct decision_defer_metrics last_defer_metrics;
 static pthread_t decision_thread;
 static pthread_t deadmans_switch_thread;
 static atomic_bool alive = true;
@@ -62,13 +75,101 @@ static int rpt_timer_fd = -1;
 static uint64_t mask;
 static unsigned int mark_flag;
 static unsigned int rpt_interval;
-
-// External functions
-void do_stat_report(FILE *f, int shutdown);
+static struct message_rate_limit kernel_queue_overflow_log =
+	MESSAGE_RATE_LIMIT_INIT(KERNEL_OVERFLOW_LOG_INTERVAL);
 
 // Local functions
 static void *decision_thread_main(void *arg);
 static void *deadmans_switch_thread_main(void *arg);
+static void dispatch_decision_event(decision_event_t *event,
+				    int *rpt_is_stale);
+static void fanotify_failure_action(failure_reason_t reason);
+static unsigned int release_ready_deferred_events(int *rpt_is_stale);
+static unsigned int shutdown_deferred_events(void);
+static unsigned int shutdown_queued_events(void);
+static unsigned int timing_queue_depth_reset(void *ctx);
+static unsigned int timing_queue_depth_restore(void *ctx, unsigned int saved);
+void fanotify_queue_report_reset(FILE *f, int reset);
+void nudge_queue(void);
+
+/*
+ * getKernelQueueOverflow - return kernel fanotify overflow count.
+ * Returns the number of FAN_Q_OVERFLOW events reported by the kernel.
+ */
+unsigned long getKernelQueueOverflow(void)
+{
+	return failure_action_count(FAILURE_REASON_KERNEL_QUEUE_OVERFLOW);
+}
+
+/*
+ * fanotify_failure_action - run the daemon-local failure response.
+ * @reason: failure condition that was already recorded.
+ * Returns nothing.
+ */
+static void fanotify_failure_action(failure_reason_t reason)
+{
+	(void)reason;
+
+	/*
+	 * The current action is observe-only. Wake the report path so serious
+	 * reliability failures are visible before the next interval report.
+	 */
+	run_stats = true;
+	nudge_queue();
+}
+
+/*
+ * handle_kernel_event - process fanotify metadata without a file descriptor.
+ * @metadata: fanotify event metadata from the kernel.
+ * Returns 1 when the event was consumed, 0 when normal event handling should
+ * continue.
+ */
+int handle_kernel_event(const struct fanotify_event_metadata *metadata)
+{
+	unsigned long total;
+	time_t now;
+
+	if (metadata->mask & FAN_Q_OVERFLOW) {
+		total = failure_action_record(
+			FAILURE_REASON_KERNEL_QUEUE_OVERFLOW);
+		now = time(NULL);
+		if (message_rate_limit_allow(&kernel_queue_overflow_log, now))
+			msg(LOG_CRIT,
+			    "Kernel fanotify queue overflow; events were lost "
+			    "(kernel_queue_overflow=%lu)", total);
+
+		fanotify_failure_action(FAILURE_REASON_KERNEL_QUEUE_OVERFLOW);
+		return 1;
+	}
+
+	return 0;
+}
+
+/*
+ * escape_path_for_log - return a shell-escaped path for logging.
+ * @path: path that may include control characters.
+ * @escaped: optional output pointer to an allocated escaped buffer.
+ * Returns escaped @path when needed, original @path when not needed,
+ * or "<unavailable>" if escaping is needed but allocation fails.
+ */
+static const char *escape_path_for_log(const char *path, char **escaped)
+{
+	size_t escaped_size;
+
+	if (escaped)
+		*escaped = NULL;
+
+	escaped_size = check_escape_shell(path);
+	if (escaped_size == 0)
+		return path;
+
+	if (escaped)
+		*escaped = escape_shell(path, escaped_size);
+	if (escaped && *escaped)
+		return *escaped;
+
+	return "<unavailable>";
+}
 
 /*
  * ignore_mounts_configured - determine whether ignore_mounts has entries.
@@ -101,6 +202,18 @@ int init_fanotify(const conf_t *conf, mlist *m)
 			strerror(errno));
 		exit(1);
 	}
+	q_metrics_snapshot(q, &last_queue_metrics);
+	if (decision_defer_init(&defer_queue, conf->subj_cache_size)) {
+		msg(LOG_ERR, "Failed setting up subject defer array (%s)",
+			strerror(errno));
+		q_close(q);
+		q = NULL;
+		exit(1);
+	}
+	decision_defer_metrics_snapshot_reset(&defer_queue,
+					      &last_defer_metrics, 0);
+	decision_timing_set_queue_depth_hooks(timing_queue_depth_reset,
+					      timing_queue_depth_restore, q);
 	our_pid = getpid();
 
 	fd = fanotify_init(FAN_CLOEXEC | FAN_CLASS_CONTENT |
@@ -126,6 +239,9 @@ int init_fanotify(const conf_t *conf, mlist *m)
 	if (fd < 0) {
 		msg(LOG_ERR, "Failed opening fanotify fd (%s)",
 			strerror(errno));
+		decision_defer_destroy(&defer_queue);
+		q_close(q);
+		q = NULL;
 		exit(1);
 	}
 
@@ -137,6 +253,7 @@ int init_fanotify(const conf_t *conf, mlist *m)
 		msg(LOG_ERR, "Failed to create decision thread (%s)",
 			strerror(rc));
 		close(fd);
+		decision_defer_destroy(&defer_queue);
 		q_close(q);
 		exit(1);
 	}
@@ -152,6 +269,7 @@ int init_fanotify(const conf_t *conf, mlist *m)
 		if (rpt_timer_fd != -1)
 			close(rpt_timer_fd);
 		close(fd);
+		decision_defer_destroy(&defer_queue);
 		q_close(q);
 		exit(1);
 	}
@@ -180,6 +298,10 @@ int init_fanotify(const conf_t *conf, mlist *m)
 	// Iterate through the mount points and add a mark
 	path = mlist_first(m);
 	while (path) {
+		char *escaped_path = NULL;
+		const char *safe_path;
+
+		safe_path = escape_path_for_log(path, &escaped_path);
 retry_mark:
 		if (fanotify_mark(fd, FAN_MARK_ADD | mark_flag,
 				  mask, -1, path) == -1) {
@@ -196,13 +318,16 @@ retry_mark:
 				goto retry_mark;
 			}
 			msg(LOG_ERR, "Error (%s) adding fanotify mark for %s",
-				strerror(errno), path);
+				strerror(errno), safe_path);
+			free(escaped_path);
 			exit(1);
 		}
-		msg(LOG_DEBUG, "added %s mount point", path);
+		msg(LOG_DEBUG, "added %s mount point", safe_path);
+		free(escaped_path);
 		path = mlist_next(m);
 	}
 
+	fanotify_fs_error_init(m);
 	return fd;
 }
 
@@ -218,22 +343,29 @@ void fanotify_update(mlist *m)
 	mnode *cur = m->head, *prev = NULL, *temp;
 
 	while (cur) {
+		char *escaped_path = NULL;
+		const char *safe_path = escape_path_for_log(cur->path,
+							    &escaped_path);
+
 		if (cur->status == MNT_ADD) {
 			// We will trust that the mask was set correctly
 			if (fanotify_mark(fd, FAN_MARK_ADD | mark_flag,
 					mask, -1, cur->path) == -1) {
 				msg(LOG_ERR,
 				    "Error (%s) adding fanotify mark for %s",
-					strerror(errno), cur->path);
+					strerror(errno), safe_path);
 			} else {
 				msg(LOG_DEBUG, "Added %s mount point",
-					cur->path);
+					safe_path);
 			}
+			fanotify_fs_error_mark(cur->path);
 		}
 
-		// Now remove the deleted mount point
+		// Now remove the deleted mount point - NOTE: the kernel
+		// cleans up the mark itself when umount ran. All we do
+		// here is update the bookkeeping.
 		if (cur->status == MNT_DELETE) {
-			msg(LOG_DEBUG, "Deleted %s mount point", cur->path);
+			msg(LOG_DEBUG, "Deleted %s mount point", safe_path);
 			temp = cur->next;
 
 			if (cur == m->head)
@@ -249,20 +381,29 @@ void fanotify_update(mlist *m)
 			prev = cur;
 			cur = cur->next;
 		}
+		free(escaped_path);
 	}
 	m->cur = m->head;  // Leave cur pointing to something valid
 }
 
 void unmark_fanotify(mlist *m)
 {
+	if (m == NULL)
+		return;
+
 	const char *path = mlist_first(m);
 
 	// Stop the flow of events
 	while (path) {
+		char *escaped_path = NULL;
+		const char *safe_path = escape_path_for_log(path, &escaped_path);
+
 		if (fanotify_mark(fd, FAN_MARK_FLUSH | mark_flag,
 				  0, -1, path) == -1)
 			msg(LOG_ERR, "Failed flushing path %s  (%s)",
-				path, strerror(errno));
+				safe_path, strerror(errno));
+		fanotify_fs_error_unmark(path);
+		free(escaped_path);
 		path = mlist_next(m);
 	}
 }
@@ -277,8 +418,15 @@ void shutdown_fanotify(mlist *m)
 	pthread_join(deadmans_switch_thread, NULL);
 
 	// Clean up
+	q_metrics_snapshot(q, &last_queue_metrics);
+	decision_defer_metrics_snapshot_reset(&defer_queue,
+					      &last_defer_metrics, 0);
+	decision_timing_set_queue_depth_hooks(NULL, NULL, NULL);
+	decision_defer_destroy(&defer_queue);
 	q_close(q);
+	q = NULL;
 	close(rpt_timer_fd);
+	fanotify_fs_error_close();
 	close(fd);
 
 	// Report results
@@ -291,16 +439,157 @@ void nudge_queue(void)
 	q_shutdown(q);
 }
 
-void decision_report(FILE *f)
+/*
+ * timing_queue_depth_reset - reset timing run max queue depth.
+ * @ctx: queue pointer.
+ * Returns the max depth value saved before reset.
+ */
+static unsigned int timing_queue_depth_reset(void *ctx)
+{
+	return q_max_depth_snapshot_reset(ctx);
+}
+
+/*
+ * timing_queue_depth_restore - snapshot timing run queue depth and restore.
+ * @ctx: queue pointer.
+ * @saved: max depth value saved before timing reset.
+ * Returns the max depth observed during the timing run.
+ */
+static unsigned int timing_queue_depth_restore(void *ctx, unsigned int saved)
+{
+	return q_max_depth_snapshot_restore(ctx, saved);
+}
+
+/*
+ * fanotify_queue_report - write fanotify queue metrics.
+ * @f: output stream.
+ * Returns nothing.
+ */
+void fanotify_queue_report(FILE *f)
+{
+	fanotify_queue_report_reset(f, 0);
+}
+
+/*
+ * fanotify_queue_report_reset - write fanotify queue metrics.
+ * @f: output stream.
+ * @reset: non-zero resets interval counters after copying them.
+ * Returns nothing.
+ */
+void fanotify_queue_report_reset(FILE *f, int reset)
 {
 	if (f == NULL)
 		return;
 
-	// Report results
-	fprintf(f, "Allowed accesses: %lu\n", getAllowed());
-	fprintf(f, "Denied accesses: %lu\n", getDenied());
+	if (q) {
+		struct queue_metrics metrics;
+		struct decision_defer_metrics defer_metrics;
+
+		q_metrics_snapshot_reset(q, &metrics, reset);
+		q_metrics_report(f, &metrics);
+		decision_defer_metrics_snapshot_reset(&defer_queue,
+						      &defer_metrics, reset);
+		decision_defer_metrics_report(f, &defer_metrics);
+	} else {
+		q_metrics_report(f, &last_queue_metrics);
+		decision_defer_metrics_report(f, &last_defer_metrics);
+	}
 }
 
+/*
+ * fanotify_defer_config_report - write defer capacity sized at startup.
+ * @f: report stream.
+ * Returns nothing.
+ */
+void fanotify_defer_config_report(FILE *f)
+{
+	struct decision_defer_metrics metrics;
+
+	if (f == NULL)
+		return;
+
+	if (q)
+		decision_defer_metrics_snapshot_reset(&defer_queue,
+						      &metrics, 0);
+	else
+		metrics = last_defer_metrics;
+	decision_defer_config_report(f, &metrics);
+}
+
+/*
+ * fanotify_defer_fallback_report - write defer fallback health indicator.
+ * @f: report stream.
+ * Returns nothing.
+ */
+void fanotify_defer_fallback_report(FILE *f)
+{
+	struct decision_defer_metrics metrics;
+
+	if (f == NULL)
+		return;
+
+	if (q)
+		decision_defer_metrics_snapshot_reset(&defer_queue,
+						      &metrics, 0);
+	else
+		metrics = last_defer_metrics;
+	decision_defer_fallback_report(f, &metrics);
+}
+
+/*
+ * fanotify_defer_age_report - write oldest deferred event age.
+ * @f: report stream.
+ * Returns nothing.
+ */
+void fanotify_defer_age_report(FILE *f)
+{
+	struct decision_defer_metrics metrics;
+
+	if (f == NULL)
+		return;
+
+	if (q)
+		decision_defer_metrics_snapshot_reset(&defer_queue,
+						      &metrics, 0);
+	else
+		metrics = last_defer_metrics;
+	decision_defer_age_report(f, &metrics);
+}
+
+/*
+ * fanotify_defer_health_report - write defer health indicators.
+ * @f: report stream.
+ * Returns nothing.
+ */
+void fanotify_defer_health_report(FILE *f)
+{
+	struct decision_defer_metrics metrics;
+
+	if (f == NULL)
+		return;
+
+	if (q)
+		decision_defer_metrics_snapshot_reset(&defer_queue,
+						      &metrics, 0);
+	else
+		metrics = last_defer_metrics;
+	decision_defer_health_report(f, &metrics);
+}
+
+/*
+ * fanotify_metrics_report_reset - write queue and defer activity metrics.
+ * @f: report stream.
+ * @reset: non-zero resets counters after snapshotting them.
+ * Returns nothing.
+ */
+void fanotify_metrics_report_reset(FILE *f, int reset)
+{
+	if (f == NULL)
+		return;
+
+	fprintf(f, "\nInter-thread queue & defer activity:\n");
+	fanotify_queue_report_reset(f, reset);
+}
 
 static void *deadmans_switch_thread_main(void *arg)
 {
@@ -323,8 +612,9 @@ static void *deadmans_switch_thread_main(void *arg)
 		if (!atomic_load_explicit(&alive, memory_order_relaxed) &&
 		    !atomic_load_explicit(&stop, memory_order_relaxed) &&
 		    q_queue_length(q) > 5) {
+			failure_action_record(FAILURE_REASON_WORKER_STALL);
 			msg(LOG_ERR,
-				"Deadman's switch activated...killing process");
+			    "Deadman's switch activated...killing process");
 			raise(SIGKILL);
 		}
 		// OK, prove it again.
@@ -363,15 +653,289 @@ static void rpt_init(struct timespec *t)
 	}
 }
 
-// write a stat report to file at the standard location
-static void rpt_write(void)
+/*
+ * run_decision_event - execute one policy decision for an event envelope.
+ * @event: event to process.
+ *
+ * Timing starts only when an event is actually processed. A deferred event
+ * keeps its original queue timestamp so queue wait includes time spent parked
+ * behind a building subject.
+ */
+static void run_decision_event(decision_event_t *event)
 {
-	FILE *f = fopen(STAT_REPORT, "w");
-	if (f) {
-		do_stat_report(f, 0);
-		fclose(f);
+	attr_lookup_metrics_set_worker(0);
+	decision_timing_decision_begin(0);
+	decision_timing_queue_dequeued(event->enqueue_ns);
+	make_policy_decision(event, fd, mask);
+	decision_timing_decision_end();
+}
+
+/*
+ * dispatch_decision_event - route one dequeued event and release defers.
+ * @event: event envelope from the inter-thread queue.
+ * @rpt_is_stale: interval report dirty flag.
+ *
+ * If another pid owns the same subject slot while its pattern state is still
+ * before STATE_FULL, the event is parked in the bounded defer array. When the
+ * array is full, processing falls back to the historical eviction behavior so
+ * memory and blocked permission events remain bounded.
+ */
+static void dispatch_decision_event(decision_event_t *event, int *rpt_is_stale)
+{
+	// The wrapper may already carry a slot when it comes from the defer list.
+	if (event->subject_slot == DECISION_EVENT_NO_SLOT)
+		event->subject_slot = event_subject_slot(event->metadata.pid);
+
+	/*
+	 * Park only when another pid owns this subject slot and still needs
+	 * its startup pattern state. If the array is full, continue into
+	 * normal processing so new_event() applies the historical eviction
+	 * behavior.
+	 */
+	if (event_subject_slot_is_blocked(event->subject_slot,
+					  event->metadata.pid)) {
+		if (decision_defer_push(&defer_queue, event) == 0) {
+			*rpt_is_stale = 1;
+			return;
+		}
+		decision_defer_count_fallback(&defer_queue);
+	}
+
+	for (;;) {
+		unsigned int slot;
+
+		/*
+		 * Turn one completed subject slot into a chain of policy
+		 * decisions. This lets backed-up events for that slot flow
+		 * through immediately instead of waiting for the next fanotify
+		 * dequeue cycle.
+		 *
+		 * Process the current event. This may be the original queue
+		 * event or a deferred event popped at the bottom of the loop.
+		 */
+		*rpt_is_stale = 1;
+		atomic_store_explicit(&alive, true, memory_order_relaxed);
+		run_decision_event(event);
+
+		/*
+		 * make_policy_decision() sets completed_subject_slot only when
+		 * processing leaves a slot empty, STATE_FULL, or later. Without
+		 * that signal there is no deferred work that can be unblocked.
+		 */
+		slot = event->completed_subject_slot;
+		if (slot == DECISION_EVENT_NO_SLOT)
+			return;
+		/*
+		 * A deferred event can start building a fresh subject in this
+		 * same slot. Stop if it became blocked again. Otherwise pop
+		 * the oldest event waiting for this slot and repeat.
+		 *
+		 * The loop cannot run forever: every iteration either returns
+		 * or removes one entry from the fixed-size defer array.
+		 */
+		if (!event_subject_slot_is_unblocked(slot))
+			return;
+		if (!decision_defer_pop_slot(&defer_queue, slot, event))
+			return;
 	}
 }
+
+/*
+ * deferred_event_is_ready - test whether a parked event can run now.
+ * @event: deferred event to inspect.
+ * @ctx: unused predicate context.
+ *
+ * Calling event_subject_slot_is_blocked() intentionally reuses the same
+ * traced/stale BUILDING eviction check used by fresh events. Without this
+ * recheck, a deferred event can wait forever when no later event collides with
+ * the same subject slot.
+ *
+ * Returns 1 when the event can run, 0 when it must remain deferred.
+ */
+static int deferred_event_is_ready(const decision_event_t *event, void *ctx)
+{
+	(void)ctx;
+
+	return !event_subject_slot_is_blocked(event->subject_slot,
+					      event->metadata.pid);
+}
+
+/*
+ * release_ready_deferred_events - run deferred events that are unblocked.
+ * @rpt_is_stale: interval report dirty flag.
+ *
+ * Periodic rechecks keep the 10 second BUILDING stale timeout effective even
+ * when no new fanotify event arrives for the same subject slot. Each pass pops
+ * the oldest ready event and dispatches it through the normal decision path.
+ *
+ * Returns the number of deferred events released.
+ */
+static unsigned int release_ready_deferred_events(int *rpt_is_stale)
+{
+	decision_event_t event;
+	unsigned int count = 0;
+
+	while (defer_queue.current &&
+	       decision_defer_pop_if(&defer_queue, deferred_event_is_ready,
+				     NULL, &event)) {
+		dispatch_decision_event(&event, rpt_is_stale);
+		count++;
+	}
+
+	if (count)
+		msg(LOG_DEBUG, "Released %u deferred fanotify events", count);
+	return count;
+}
+
+/*
+ * shutdown_fallback_decision - get the shutdown reply decision.
+ * Returns FAN_ALLOW in permissive mode and FAN_DENY otherwise.
+ */
+static int shutdown_fallback_decision(void)
+{
+	if (__atomic_load_n(&config.permissive, __ATOMIC_RELAXED))
+		return FAN_ALLOW;
+	return FAN_DENY;
+}
+
+/*
+ * shutdown_queued_events - reply to every event left in the input queue.
+ *
+ * The decision thread exits its main loop as soon as stop is observed. Any
+ * permission event that reached the inter-thread queue but was not processed
+ * yet still owns a live fd and can leave the requesting task blocked. During
+ * shutdown, answer those queued events with the same permissive fallback policy
+ * used for other bounded failure paths.
+ *
+ * Returns the number of events answered.
+ */
+static unsigned int shutdown_queued_events(void)
+{
+	decision_event_t event;
+	unsigned int count = 0;
+	int decision = shutdown_fallback_decision();
+
+	while (q != NULL && q_queue_length(q) > 0) {
+		if (q_dequeue(q, &event) != 1)
+			break;
+		reply_event(fd, &event.metadata, decision, NULL);
+		count++;
+	}
+
+	return count;
+}
+
+/*
+ * shutdown_deferred_events - reply to every event left in the defer array.
+ *
+ * Deferred fanotify permission events still own live fds. During shutdown each
+ * must be answered exactly once, using the same permissive fallback policy as
+ * queue-full handling, so the blocked task and descriptor are released.
+ *
+ * Returns the number of events answered.
+ */
+static unsigned int shutdown_deferred_events(void)
+{
+	decision_event_t event;
+	unsigned int count = 0;
+	int decision = shutdown_fallback_decision();
+
+	while (decision_defer_pop_any(&defer_queue, &event)) {
+		reply_event(fd, &event.metadata, decision, NULL);
+		count++;
+	}
+
+	return count;
+}
+
+#ifdef TEST_SUBJECT_DEFER
+/*
+ * test_notify_queue_reset - initialize notify.c queue state for unit tests.
+ * @entries: fixed queue capacity.
+ *
+ * Returns 0 on success and -1 on allocation failure.
+ */
+int test_notify_queue_reset(unsigned int entries)
+{
+	if (q != NULL)
+		q_close(q);
+	q = q_open(entries);
+	return q == NULL ? -1 : 0;
+}
+
+/*
+ * test_notify_queue_destroy - release notify.c queue state after unit tests.
+ * Returns nothing.
+ */
+void test_notify_queue_destroy(void)
+{
+	if (q == NULL)
+		return;
+	q_close(q);
+	q = NULL;
+}
+
+/*
+ * test_notify_queue_push - enqueue an event in notify.c queue state.
+ * @event: event copied into the queue.
+ *
+ * Returns 0 on success and -1 when the queue rejects the event.
+ */
+int test_notify_queue_push(const decision_event_t *event)
+{
+	return q_enqueue(q, event);
+}
+
+/*
+ * test_notify_shutdown_queued_events - run production queue cleanup.
+ * Returns the number of queued events answered.
+ */
+unsigned int test_notify_shutdown_queued_events(void)
+{
+	return shutdown_queued_events();
+}
+
+/*
+ * test_notify_defer_reset - initialize notify.c defer state for unit tests.
+ * @subj_cache_size: subject cache size used to derive defer capacity.
+ *
+ * Returns 0 on success and -1 on allocation failure.
+ */
+int test_notify_defer_reset(unsigned int subj_cache_size)
+{
+	decision_defer_destroy(&defer_queue);
+	return decision_defer_init(&defer_queue, subj_cache_size);
+}
+
+/*
+ * test_notify_defer_destroy - release notify.c defer state after unit tests.
+ * Returns nothing.
+ */
+void test_notify_defer_destroy(void)
+{
+	decision_defer_destroy(&defer_queue);
+}
+
+/*
+ * test_notify_defer_push - park an event in notify.c defer state.
+ * @event: event copied into the defer queue.
+ *
+ * Returns 0 on success and -1 when the queue rejects the event.
+ */
+int test_notify_defer_push(const decision_event_t *event)
+{
+	return decision_defer_push(&defer_queue, event);
+}
+
+/*
+ * test_notify_shutdown_deferred_events - run production shutdown cleanup.
+ * Returns the number of deferred events answered.
+ */
+unsigned int test_notify_shutdown_deferred_events(void)
+{
+	return shutdown_deferred_events();
+}
+#endif
 
 static void *decision_thread_main(void *arg)
 {
@@ -399,16 +963,26 @@ static void *decision_thread_main(void *arg)
 
 	while (!stop) {
 		int rc;
-		struct fanotify_event_metadata metadata;
+		decision_event_t event;
+
+		/*
+		 * Apply asynchronous timing-control work on the decision
+		 * thread. SIGUSR1 handlers and overflow detection only set
+		 * atomic request flags; this call starts/stops manual timing,
+		 * restores queue-depth accounting, and writes any required
+		 * timing report outside signal context.
+		 */
+		decision_timing_process_requests(&config);
 
 		// if an interval has been configured
 		if (rpt_interval) {
 			errno = 0;
-			rc = q_timed_dequeue(q, &metadata, &rpt_timeout);
+			rc = q_timed_dequeue(q, &event, &rpt_timeout);
 			if (rc == 0) {
+				uint64_t expired = 0;
+
 				// check for timer expirations
 				if (errno == ETIMEDOUT) {
-					uint64_t expired = 0;
 					if (read(rpt_timer_fd, &expired,
 						sizeof(uint64_t)) == -1) {
 						// EAGAIN expected w/nonblocking
@@ -420,61 +994,95 @@ static void *decision_thread_main(void *arg)
 							continue;
 						}
 					}
-					// timer expired or stats explicitly
-					// requested
-					if (expired || run_stats) {
+				}
+				// timer expired or stats explicitly requested
+				if (expired || run_stats) {
 					// write a new report only when one of
 					// 1. new events seen since last report
 					// 2. explicitly requested w/run_stats
-						if (rpt_is_stale || run_stats) {
-							rpt_write();
-							run_stats = 0;
-							rpt_is_stale = 0;
-						}
-						// adjust the pthread timeout to
-						// a full interval from now
-						if (clock_gettime(CLOCK_MONOTONIC,
-								&rpt_timeout)) {
-							// gettime errors are
-							// unrecoverable
-							rpt_disable(
-							    "clock failure");
-							continue;
-						}
-						rpt_timeout.tv_sec +=
-							rpt_interval;
+					if (rpt_is_stale || run_stats) {
+						state_report_write(
+						    state_report_reason_for_triggers(
+							expired));
+						run_stats = 0;
+						rpt_is_stale = 0;
 					}
+					// adjust the timed dequeue timeout to
+					// a full interval from now
+					if (clock_gettime(CLOCK_REALTIME,
+							&rpt_timeout)) {
+						// gettime errors are
+						// unrecoverable
+						rpt_disable("clock failure");
+						continue;
+					}
+					rpt_timeout.tv_sec += rpt_interval;
 				}
 				continue;
 			}
+			if (rc < 0)
+				continue;
 		} else {
-			rc = q_dequeue(q, &metadata);
+			int timed_for_defer = 0;
+			struct timespec defer_timeout;
+
+			if (defer_queue.current &&
+			    clock_gettime(CLOCK_REALTIME, &defer_timeout) == 0) {
+				defer_timeout.tv_sec +=
+					DEFER_RECHECK_INTERVAL_SEC;
+				errno = 0;
+				rc = q_timed_dequeue(q, &event,
+						     &defer_timeout);
+				timed_for_defer = 1;
+			} else {
+				rc = q_dequeue(q, &event);
+			}
 			if (rc == 0) {
 				if (run_stats) {
-					rpt_write();
+					state_report_write(STATE_REPORT_SIGNAL);
 					run_stats = 0;
 				}
+				if (timed_for_defer && errno == ETIMEDOUT)
+					release_ready_deferred_events(
+						&rpt_is_stale);
 				continue;
 			}
+			if (rc < 0)
+				continue;
 			if (run_stats) {
-				rpt_write();
+				state_report_write(STATE_REPORT_SIGNAL);
 				run_stats = 0;
 			}
 		}
 
 		atomic_store_explicit(&alive, true, memory_order_relaxed);
-		rpt_is_stale = 1;
-		make_policy_decision(&metadata, fd, mask);
+		dispatch_decision_event(&event, &rpt_is_stale);
 	}
+	unsigned int queued = shutdown_queued_events();
+	unsigned int deferred = shutdown_deferred_events();
+
+	if (queued || deferred)
+		msg(LOG_INFO,
+		    "Replied to %u queued and %u deferred fanotify events during shutdown",
+		    queued, deferred);
+	msg(LOG_DEBUG, "Decision thread shutdown backlog: queued=%u deferred=%u",
+	    queued, deferred);
 	msg(LOG_DEBUG, "Exiting decision thread");
 	return NULL;
 }
 
+/*
+ * handle_events - read policy permission fanotify events.
+ * Returns nothing.
+ */
 void handle_events(void)
 {
 	const struct fanotify_event_metadata *metadata;
 	struct fanotify_event_metadata buf[FANOTIFY_BUFFER_SIZE];
 	ssize_t len = -2;
+
+	if (fd < 0)
+		return;
 
 	while (len < 0) {
 		do {
@@ -500,21 +1108,39 @@ void handle_events(void)
 			exit(1);
 		}
 
+		if (handle_kernel_event(metadata)) {
+			metadata = FAN_EVENT_NEXT(metadata, len);
+			continue;
+		}
+
 		if (metadata->fd >= 0) {
 			if (metadata->mask & mask) {
 				if (metadata->pid == our_pid)
 					reply_event(fd, metadata, FAN_ALLOW,
 						    NULL);
-				else if (q_enqueue(q, metadata)) {
-					msg(LOG_ERR,
-				"Failed to enqueue event for PID %d: "
-				"queue is full, please consider tuning q_size "
-				"if issue happens often", metadata->pid);
-					int decision = FAN_DENY;
-					if (config.permissive)
-						decision = FAN_ALLOW;
-					reply_event(fd, metadata, decision,
-						    NULL);
+				else {
+					decision_event_t event;
+
+					decision_event_init(&event, metadata);
+					if (q_enqueue(q, &event)) {
+						int decision = FAN_DENY;
+
+						failure_action_record(
+						    FAILURE_REASON_QUEUE_FULL);
+						msg(LOG_ERR,
+						    "Failed to enqueue event "
+						    "for PID %d: queue is "
+						    "full, please consider "
+						    "tuning q_size if issue "
+						    "happens often",
+						    metadata->pid);
+						if (__atomic_load_n(
+							    &config.permissive,
+							    __ATOMIC_RELAXED))
+							decision = FAN_ALLOW;
+						reply_event(fd, metadata,
+							    decision, NULL);
+					}
 				}
 			} else {
 				// This should never happen. Reply with deny
@@ -526,4 +1152,3 @@ void handle_events(void)
 		metadata = FAN_EVENT_NEXT(metadata, len);
 	}
 }
-

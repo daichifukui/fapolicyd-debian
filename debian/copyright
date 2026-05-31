@@ -4,7 +4,7 @@ Upstream-Contact: https://github.com/linux-application-whitelisting/fapolicyd
 Source: https://github.com/linux-application-whitelisting/fapolicyd.git
 
 Files: *
-Copyright: 2016 - 2022,Red Hat Inc.
+Copyright: 2016-2026, Red Hat Inc.
 License: GPL-3+
 
 Files: rules.d/Makefile.am
@@ -19,7 +19,6 @@ Files: rules.d/Makefile.am
  src/library/escape.h
  src/library/fapolicyd-backend.h
  src/library/fapolicyd-defs.h
- src/library/fd-fgets.c
  src/library/file-backend.c
  src/library/lru.c
  src/library/object.h
@@ -37,8 +36,10 @@ Copyright: 2016,2019,2022, Red Hat Inc.
   2019-2022, Red Hat Inc.
   2020,2022, Red Hat Inc.
   2020, Red Hat Inc.
-  2021, Red Hat Inc.
+  2020-23, Red Hat Inc.
+  2021,23 Red Hat Inc.
   2022, Red Hat Inc.
+  2022-24 Red Hat Inc.
 License: GPL-2+
 
 Files: doc/Makefile.am
@@ -71,25 +72,30 @@ Files: src/daemon/fapolicyd.c
  src/library/process.c
  src/library/process.h
 Copyright: 2016,2018-22 Red Hat Inc.
+  2016,2018-23 Red Hat Inc.
+  2016,2018-24 Red Hat Inc.
   2016,2019-22 Red Hat Inc.
   2016,2020-22 Red Hat Inc.
   2018-22 Red Hat Inc.
 License: GPL-2+
 
-Files: src/library/fd-fgets.h
+Files: src/library/fd-fgets.c
+ src/library/fd-fgets.h
  src/library/queue.c
  src/library/queue.h
  src/tests/Makefile.am
 Copyright: 2016,2018,2022, Red Hat Inc.
+  2018,2022,2025 Red Hat Inc.
   2019-2020,2022, Red Hat Inc.
+  2019,2020,2022,2025 Red Hat Inc.
   2020 Red Hat Inc.
 License: LGPL-2.1+
 
 Files: src/library/daemon-config.h
  src/library/event.c
  src/library/rules.c
-Copyright: 2016, 2018, -20 Red Hat Inc.
-  2016,2018,2019-20 Red Hat Inc.
+Copyright: 2016,2018,2019-20 Red Hat Inc.
+  2016,2018-20,2023 Red Hat Inc.
   2018-20 Red Hat Inc.
 License: GPL-2+
 
@@ -104,11 +110,11 @@ Copyright: 2016-17,2019 Red Hat Inc., Durham, North Carolina.
 License: GPL-2+
 
 Files: src/daemon/notify.c
-Copyright: 2016-18,22 Red Hat Inc.
+Copyright: 2016-18,2022-24 Red Hat Inc.
 License: GPL-2+
 
 Files: src/library/event.h
-Copyright: 2016,2018-19 Red Hat Inc.
+Copyright: 2016,2018-19,2023 Red Hat Inc.
 License: GPL-2+
 
 Files: src/library/conf.h
@@ -116,11 +122,11 @@ Copyright: 2018-20,22 Red Hat Inc.
 License: GPL-2+
 
 Files: src/library/policy.c
-Copyright: 2016,2019-22 Red Hat
+Copyright: 2016,2019-25 Red Hat Inc.
 License: GPL-2+
 
 Files: src/library/policy.h
-Copyright: 2016,2020, Red Hat
+Copyright: 2016,2020,2023 Red Hat
 License: GPL-2+
 
 Files: src/library/daemon-config.c
@@ -132,6 +138,56 @@ Copyright: Costa Tsaousis
            1998-2004, Free Software Foundation, Inc.
            Steve Grubb
 License: LGPL-2.1+
+
+Files: src/cli/ignore-mounts.c
+ src/cli/ignore-mounts.h
+ src/cli/rule-lint.c
+ src/cli/rule-lint.h
+ src/daemon/decision-defer.c
+ src/daemon/decision-defer.h
+ src/daemon/fanotify-fs-error.c
+ src/daemon/fanotify-fs-error.h
+ src/daemon/state-report.c
+ src/daemon/state-report.h
+ src/library/attr-lookup-metrics.c
+ src/library/attr-lookup-metrics.h
+ src/library/decision-event.h
+ src/library/decision-timing.c
+ src/library/decision-timing.h
+ src/library/failure-action.c
+ src/library/failure-action.h
+ src/library/policy-metrics.c
+ src/library/policy-metrics.h
+ src/tests/stress/Makefile.am
+ src/tests/stress/fapolicyd-stress.c
+Copyright: 2026 Red Hat Inc.
+License: GPL-2+
+
+Files: src/library/filter.c
+ src/library/filter.h
+Copyright: 2023 Red Hat Inc.
+License: GPL-2+
+
+Files: src/library/stack.c
+ src/library/stack.h
+Copyright: 2023 Red Hat Inc., Durham, North Carolina.
+License: GPL-2+
+
+Files: src/handler/fapolicyd-rpm-loader.c
+Copyright: 2025-2025 Red Hat Inc.
+License: GPL-2+
+
+Files: src/perf-test/fapolicyd-perf-test.c
+Copyright: 2025-2026 Red Hat Inc.
+License: GPL-2+
+
+Files: src/tests/trustdb_format_test.c
+Copyright: 2024 Red Hat
+License: GPL-2+
+
+Files: src/tests/trustdb_lmdb_test.c
+Copyright: 2026 Red Hat
+License: GPL-2+
 
 Files: debian/*
 License: GPL-3+

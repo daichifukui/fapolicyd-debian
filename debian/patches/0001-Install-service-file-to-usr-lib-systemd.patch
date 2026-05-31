@@ -12,9 +12,9 @@ diff --git a/configure.ac b/configure.ac
 index d0b99f1..0240291 100644
 --- a/configure.ac
 +++ b/configure.ac
-@@ -152,9 +152,13 @@ AM_CONDITIONAL(WITH_DEB, test x$use_deb = xyes)
- 
- AM_CONDITIONAL(NEED_MD5, test x$use_deb = xyes)
+@@ -209,9 +209,13 @@
+ use_stress=$enableval,use_stress=no)
+ AM_CONDITIONAL(WITH_STRESS, test x$use_stress = xyes)
  
 -dnl FIXME some day pass this on the command line
 -def_systemdsystemunitdir=${prefix}/lib/systemd/system

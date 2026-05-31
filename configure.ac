@@ -1,5 +1,5 @@
 AC_REVISION($Revision: 1.3 $)dnl
-AC_INIT([fapolicyd],[1.4.3])
+AC_INIT([fapolicyd],[1.5])
 AC_PREREQ([2.60])dnl
 AC_CONFIG_HEADERS([config.h])
 AC_CONFIG_MACRO_DIR([m4])
@@ -10,6 +10,31 @@ AC_CANONICAL_TARGET
 AM_INIT_AUTOMAKE(foreign subdir-objects)
 LT_INIT
 AC_SUBST(LIBTOOL_DEPS)
+
+AC_MSG_CHECKING([whether build host is RHEL 8])
+fapolicyd_rhel8=no
+if test -r /etc/os-release; then
+	fapolicyd_rhel8=`(
+		. /etc/os-release
+		if test "x$ID" = xrhel; then
+			case "$VERSION_ID" in
+			8|8.*)
+				echo yes
+				;;
+			*)
+				echo no
+				;;
+			esac
+		else
+			echo no
+		fi
+	)`
+fi
+AC_MSG_RESULT([$fapolicyd_rhel8])
+if test "x$fapolicyd_rhel8" = xyes; then
+	AC_DEFINE([FAPOLICYD_RHEL8], [1],
+		[Define if the build host is Red Hat Enterprise Linux 8])
+fi
 
 echo .
 echo Checking for programs
@@ -126,6 +151,26 @@ if test $perm = "no"; then
 fi
 AC_CHECK_DECLS([FAN_MARK_FILESYSTEM], [], [], [[#include <linux/fanotify.h>]])
 
+enable_fanotify_fs_error=no
+dnl FAN_FS_ERROR shutdown currently exposes a kernel close(2) hang. Keep the
+dnl monitor compiled out until the kernel problem is understood.
+dnl AC_ARG_ENABLE(fanotify-fs-error,
+dnl AS_HELP_STRING([--disable-fanotify-fs-error],
+dnl [disable FAN_FS_ERROR health monitoring even when supported]),
+dnl [enable_fanotify_fs_error=$enableval],
+dnl [enable_fanotify_fs_error=yes])
+dnl case x$enable_fanotify_fs_error in
+dnl 	xyes)
+dnl 		AC_DEFINE([FAPOLICYD_ENABLE_FANOTIFY_FS_ERROR], [1],
+dnl 			[Define to enable FAN_FS_ERROR health monitoring])
+dnl 		;;
+dnl 	xno)
+dnl 		;;
+dnl 	*)
+dnl 		AC_MSG_ERROR([bad value $enableval for --enable-fanotify-fs-error])
+dnl 		;;
+dnl esac
+
 withval=""
 AC_ARG_WITH(rpm,
 AS_HELP_STRING([--with-rpm],[Use the rpm database as a trust source]),
@@ -151,6 +196,18 @@ fi
 AM_CONDITIONAL(WITH_DEB, test x$use_deb = xyes)
 
 AM_CONDITIONAL(NEED_MD5, test x$use_deb = xyes)
+
+withval=""
+AC_ARG_WITH(perf-test,
+AS_HELP_STRING([--with-perf-test],[Build and install a performance test utility]),
+use_perf_test=$withval,use_perf_test=no)
+AM_CONDITIONAL(WITH_PERF_TEST, test x$use_perf_test = xyes)
+
+AC_ARG_ENABLE(stress,
+AS_HELP_STRING([--enable-stress],
+[Build non-installed stress test helper (default=no)]),
+use_stress=$enableval,use_stress=no)
+AM_CONDITIONAL(WITH_STRESS, test x$use_stress = xyes)
 
 dnl FIXME some day pass this on the command line
 def_systemdsystemunitdir=${prefix}/lib/systemd/system
@@ -179,7 +236,13 @@ AC_CHECK_LIB(lmdb, mdb_env_create, , [AC_MSG_ERROR([liblmdb not found])], -llmdb
 
 LD_SO_PATH
 
-AC_CONFIG_FILES([Makefile src/Makefile src/tests/Makefile init/Makefile doc/Makefile rules.d/Makefile])
+AC_CONFIG_FILES([Makefile
+	src/Makefile
+	src/tests/Makefile
+	src/tests/stress/Makefile
+	init/Makefile
+	doc/Makefile
+	rules.d/Makefile])
 AC_OUTPUT
 
 echo .
@@ -195,5 +258,6 @@ echo "
 `echo $LDFLAGS | fmt -w 50 | sed 's,^,                          ,'`
   __attr_access support:  $ACCESS
   __attr_dealloc_free support: $DEALLOC
+  FAN_FS_ERROR monitoring: $enable_fanotify_fs_error
 "
  

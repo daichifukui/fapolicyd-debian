@@ -44,25 +44,28 @@ void stack_destroy(stack_t *_stack)
 }
 
 // push to the top of the stack
-void stack_push(stack_t *_stack, void *_data)
+void stack_push(stack_t *_stack, const void *_data)
 {
 	if (_stack == NULL)
 		return;
 
-	list_prepend(_stack, NULL, (void *)_data);
+	list_prepend(_stack, NULL, (const char *)_data);
 }
 
 // pop the the top without returning what was on the top
 void stack_pop(stack_t *_stack)
 {
-	if (_stack == NULL)
+	if (_stack == NULL || _stack->first == NULL)
 		return;
 
 	list_item_t *first = _stack->first;
 	_stack->first = first->next;
+	if (_stack->first == NULL)
+		_stack->last = NULL;
 	first->data = NULL;
 	list_destroy_item(&first);
-	_stack->count--;
+	if (_stack->count > 0)
+		_stack->count--;
 
 	return;
 }

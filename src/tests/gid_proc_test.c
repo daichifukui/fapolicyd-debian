@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <error.h>
 #include <string.h>
+#include <fcntl.h>
 #include "attr-sets.h"
 #include "process.h"
 
@@ -18,8 +19,82 @@
 static void require_group(attr_sets_entry_t *set, unsigned int gid,
 			  const char *label)
 {
-	if (!check_int_attr_set(set, (int64_t)gid))
+	if (!attr_set_check_int(set, (int64_t)gid))
 		error(1, 0, "%s group %u not found", label, gid);
+}
+
+
+/*
+ * check_split_groups_status - verify parser consumes fragmented Groups lines
+ *
+ * Return: none; exits through error() if parsing misses expected gids.
+ */
+static void check_split_groups_status(void)
+{
+	char status_template[] = "/tmp/fapolicyd-status-XXXXXX";
+	char long_groups[512];
+	char content[1024];
+	int fd;
+	int len;
+	unsigned int gid_values[] = {
+		1000, 1001, 1002, 1003, 1004,
+		1234567890, 1006, 1007, 1008, 1009,
+		1010, 1011, 1012, 1013, 1014,
+		1015, 1016, 1017, 1018, 1019,
+	};
+	struct proc_status_info info = {
+		.ppid = -1,
+		.uid = NULL,
+		.groups = NULL,
+		.comm = NULL,
+	};
+	attr_sets_entry_t *groups;
+	size_t i;
+
+	len = snprintf(long_groups, sizeof(long_groups),
+		"Groups: 1000 1001 1002 1003 1004 1234567890 "
+		"1006 1007 1008 1009 1010 1011 1012 1013 "
+		"1014 1015 1016 1017 1018 1019\n");
+	if (len < 0 || (size_t)len >= sizeof(long_groups))
+		error(1, 0, "Unable to format Groups line");
+
+	len = snprintf(content, sizeof(content),
+		"Name:	testproc\n"
+		"Gid:	1000 1001 1002 1003\n"
+		"%s",
+		long_groups);
+	if (len < 0 || (size_t)len >= sizeof(content))
+		error(1, 0, "Unable to format synthetic status content");
+
+	fd = mkstemp(status_template);
+	if (fd < 0)
+		error(1, errno, "mkstemp failed");
+
+	if (write(fd, content, (size_t)len) != len)
+		error(1, errno, "write synthetic status failed");
+
+	if (lseek(fd, 0, SEEK_SET) == (off_t)-1)
+		error(1, errno, "lseek synthetic status failed");
+
+	if (read_proc_status_fd(fd, PROC_STAT_GID, &info) != 0)
+		error(1, 0, "Unable to parse synthetic status file");
+
+	close(fd);
+	unlink(status_template);
+
+	groups = info.groups;
+	info.groups = NULL;
+	if (!groups)
+		error(1, 0, "Synthetic gid set not available");
+
+	for (i = 0; i < sizeof(gid_values) / sizeof(gid_values[0]); i++) {
+		if (!attr_set_check_int(groups, (int64_t)gid_values[i])) {
+			error(1, 0, "Synthetic group %u not found",
+				gid_values[i]);
+		}
+	}
+
+	attr_set_destroy(groups);
 }
 
 /*
@@ -43,6 +118,8 @@ int main(void)
 	char buf[4096];
 	int saw_gid_line = 0;
 	unsigned int missing_gid;
+
+	check_split_groups_status();
 
 	if (read_proc_status(getpid(), PROC_STAT_GID, &info) != 0)
 		error(1, 0, "Unable to obtain gid set");
@@ -92,7 +169,7 @@ int main(void)
 		if (gids[i] == gid)
 			check_intersect = 1;
 		printf("Checking for %u...", (unsigned int)gids[i]);
-		res = check_int_attr_set(groups, (int64_t)gids[i]);
+		res = attr_set_check_int(groups, (int64_t)gids[i]);
 		if (!res)
 			error(1, 0, "Group %u not found", (unsigned int)gids[i]);
 		printf("found\n");
@@ -100,37 +177,35 @@ int main(void)
 
 	missing_gid = 0;
 	for (; missing_gid < UINT_MAX; missing_gid++) {
-		if (!check_int_attr_set(groups, (int64_t)missing_gid))
+		if (!attr_set_check_int(groups, (int64_t)missing_gid))
 			break;
 	}
 
 	if (missing_gid == UINT_MAX)
 		error(1, 0, "Unable to determine missing group for test");
 
-	res = check_int_attr_set(groups, (int64_t)missing_gid);
+	res = attr_set_check_int(groups, (int64_t)missing_gid);
 	if (res)
 		error(1, 0, "Found unexpected group");
 
 	if (check_intersect) {
 		printf("Doing Negative AVL intersection\n");
-		attr_sets_entry_t *g = init_standalone_set(UNSIGNED);
-		append_int_attr_set(g, (int64_t)missing_gid);
-		append_int_attr_set(g, (int64_t)(missing_gid + 1));
+		attr_sets_entry_t *g = attr_set_create(NULL, UNSIGNED);
+		attr_set_append_int(g, (int64_t)missing_gid);
+		attr_set_append_int(g, (int64_t)(missing_gid + 1));
 		res = avl_intersection(&(g->tree), &(groups->tree));
 		if (res)
 			error(1, 0, "Negative AVL intersection failed");
 
 		printf("Doing Positive AVL intersection\n");
-		append_int_attr_set(g, (int64_t)gid);
+		attr_set_append_int(g, (int64_t)gid);
 		res = avl_intersection(&(g->tree), &(groups->tree));
 		if (!res)
 			error(1, 0, "Positive AVL intersection failed");
-		destroy_attr_set(g);
-		free(g);
+		attr_set_destroy(g);
 	}
 
-	destroy_attr_set(groups);
-	free(groups);
+	attr_set_destroy(groups);
 
 	return 0;
 }

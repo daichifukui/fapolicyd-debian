@@ -20,9 +20,19 @@
 #
 
 CONFIG_CLEAN_FILES = *.orig *.cur
+
+SUBDIRS =
+if WITH_STRESS
+SUBDIRS += stress
+endif
+
 check_PROGRAMS = avl_test gid_proc_test uid_proc_test escape_test \
 attr_sets_test elf_file_test fd_fgets_test file_type_detect_test \
-rules_test event_test trustdb_format_test lru_test
+rules_test policy_reload_test policy_concurrent_test failure_action_test \
+queue_test event_test \
+trustdb_format_test trustdb_lmdb_test lru_test notify_test \
+decision_defer_test \
+decision_timing_report_test
 
 AM_CPPFLAGS = -I${top_srcdir}/src/library/
 AM_CFLAGS = -std=gnu11
@@ -45,11 +55,46 @@ file_type_detect_test_LDADD = ${top_builddir}/src/.libs/libfapolicyd.la
 rules_test_SOURCES = rules_test.c
 rules_test_LDADD = ${top_builddir}/src/.libs/libfapolicyd.la
 rules_test_CPPFLAGS = -I${top_srcdir}/src/library/ -DTEST_BASE=\"${top_srcdir}\"
+policy_reload_test_SOURCES = policy_reload_test.c test-stubs.c
+policy_reload_test_LDADD = ${top_builddir}/src/.libs/libfapolicyd.la
+policy_concurrent_test_SOURCES = policy_concurrent_test.c test-stubs.c
+policy_concurrent_test_LDADD = ${top_builddir}/src/.libs/libfapolicyd.la
+policy_concurrent_test_LDFLAGS = -pthread
+failure_action_test_SOURCES = failure_action_test.c \
+	${top_srcdir}/src/library/failure-action.c
+queue_test_SOURCES = queue_test.c test-stubs.c
+queue_test_LDADD = ${top_builddir}/src/.libs/libfapolicyd.la
 trustdb_format_test_SOURCES = trustdb_format_test.c
+trustdb_lmdb_test_SOURCES = trustdb_lmdb_test.c test-stubs.c
+trustdb_lmdb_test_LDADD = ${top_builddir}/src/.libs/libfapolicyd.la
 lru_test_SOURCES = lru_test.c test-stubs.c
 lru_test_LDADD = ${top_builddir}/src/.libs/libfapolicyd.la
+notify_test_SOURCES = notify_test.c test-stubs.c \
+	${top_srcdir}/src/daemon/decision-defer.c \
+	${top_srcdir}/src/daemon/fanotify-fs-error.c \
+	${top_srcdir}/src/daemon/notify.c \
+	${top_srcdir}/src/daemon/mounts.c \
+	${top_srcdir}/src/daemon/state-report.c
+notify_test_LDADD = ${top_builddir}/src/.libs/libfapolicyd.la
+notify_test_CPPFLAGS = \
+	-I${top_srcdir}/src/library/ \
+	-I${top_srcdir}/src/daemon/ \
+	-DTEST_SUBJECT_DEFER
+decision_defer_test_SOURCES = decision_defer_test.c \
+	${top_srcdir}/src/daemon/decision-defer.c
+decision_defer_test_CPPFLAGS = \
+	-I${top_builddir} \
+	-I${top_srcdir}/src/library/ \
+	-I${top_srcdir}/src/daemon/
+decision_timing_report_test_SOURCES = decision_timing_report_test.c \
+	${top_srcdir}/src/library/decision-timing.c
+decision_timing_report_test_CPPFLAGS = \
+	-I${top_builddir} \
+	-I${top_srcdir}/src/library/ \
+	-DTEST_DECISION_TIMING_REPORT
 event_test_SOURCES = event_test.c
 event_test_LDADD = \
+	${top_builddir}/src/library/libfapolicyd_la-attr-lookup-metrics.o \
 	${top_builddir}/src/library/libfapolicyd_la-event.o \
 	${top_builddir}/src/library/libfapolicyd_la-lru.o \
 	${top_builddir}/src/library/libfapolicyd_la-subject.o \
@@ -57,7 +102,8 @@ event_test_LDADD = \
 	${top_builddir}/src/library/libfapolicyd_la-object.o \
 	${top_builddir}/src/library/libfapolicyd_la-object-attr.o \
 	${top_builddir}/src/library/libfapolicyd_la-attr-sets.o \
-	${top_builddir}/src/library/libfapolicyd_la-avl.o
+	${top_builddir}/src/library/libfapolicyd_la-avl.o \
+	${top_builddir}/src/library/libfapolicyd_la-decision-timing.o
 event_test_DEPENDENCIES = $(event_test_LDADD)
 
 if WITH_RPM

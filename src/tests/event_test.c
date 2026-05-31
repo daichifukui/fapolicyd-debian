@@ -7,6 +7,7 @@
 #include <stdatomic.h>
 #include <sys/fanotify.h>
 
+#include "attr-lookup-metrics.h"
 #include "event.h"
 #include "conf.h"
 #include "process.h"
@@ -51,9 +52,10 @@ int compare_file_infos(const struct file_info *p1, const struct file_info *p2);
 char *get_file_from_fd(int fd, pid_t pid, size_t blen, char *buf);
 uint32_t gather_elf(int fd, off_t size);
 void msg(int priority, const char *fmt, ...);
-unsigned int rules_get_proc_status_mask(void);
+unsigned int policy_get_rules_proc_status_mask(void);
 unsigned int policy_get_syslog_proc_status_mask(void);
-int read_proc_status(pid_t pid, unsigned int fields, struct proc_status_info *info);
+int read_proc_status(pid_t pid, unsigned int fields,
+		struct proc_status_info *info);
 char *get_program_from_pid(pid_t pid, size_t blen, char *buf);
 char *get_type_from_pid(pid_t pid, size_t blen, char *buf);
 uid_t get_program_auid_from_pid(pid_t pid);
@@ -99,6 +101,8 @@ static const struct stub_file_record file_table[] = {
 	{ 31, 32, 3131, 512,  313, "/stub/bin/fifth" },
 	{ 40, 41, 4040, 256,  404, "/stub/bin/sixth" },
 };
+
+static pid_t traced_proc_pid = -1;
 
 /* --- Stub implementations ------------------------------------------------ */
 
@@ -215,6 +219,8 @@ struct proc_info *stat_proc_entry(pid_t pid)
 	info->state = STATE_COLLECTING;
 	info->path1 = NULL;
 	info->path2 = NULL;
+	info->building_started_ns = 0;
+	info->building_event_count = 0;
 	info->elf_info = 0;
 	return info;
 }
@@ -333,7 +339,7 @@ void msg(int priority, const char *fmt, ...)
 }
 
 /* Return zero to disable reading of /proc status fields during tests. */
-unsigned int rules_get_proc_status_mask(void)
+unsigned int policy_get_rules_proc_status_mask(void)
 {
 	return 0;
 }
@@ -347,13 +353,18 @@ unsigned int policy_get_syslog_proc_status_mask(void)
 /*
  * Provide an inert implementation for read_proc_status() that always succeeds.
  */
-int read_proc_status(pid_t pid, unsigned int fields, struct proc_status_info *info)
+int read_proc_status(pid_t pid, unsigned int fields,
+		struct proc_status_info *info)
 {
 	(void)pid;
-	(void)fields;
 	if (info == NULL)
 		return -1;
 	info->ppid = -1;
+	if (fields & PROC_STAT_TRACER)
+		info->tracer_state = pid == traced_proc_pid ?
+			PROC_TRACER_TRACED : PROC_TRACER_NOT_TRACED;
+	else
+		info->tracer_state = PROC_TRACER_UNKNOWN;
 	info->uid = NULL;
 	info->groups = NULL;
 	info->comm = NULL;
@@ -443,6 +454,92 @@ char *get_hash_from_fd2(int fd, size_t size, file_hash_alg_t alg)
 		} \
 	} while (0)
 
+struct metric_expectation {
+	unsigned long long requests;
+	unsigned long long lookups;
+};
+
+/*
+ * reset_attr_lookup_metrics - clear all attribute lookup counters.
+ * Returns nothing.
+ */
+static void reset_attr_lookup_metrics(void)
+{
+	struct attr_lookup_metric_snapshot snapshot;
+	unsigned int type;
+
+	for (type = SUBJ_START; type <= SUBJ_END; type++)
+		attr_lookup_metrics_subject_snapshot(type, &snapshot, 1);
+	for (type = OBJ_START; type <= OBJ_END; type++)
+		attr_lookup_metrics_object_snapshot(type, &snapshot, 1);
+}
+
+/*
+ * check_subject_metric - assert one subject attribute metric snapshot.
+ * @type: subject attribute to inspect.
+ * @expected: expected request and lookup counts.
+ * @code: test failure code.
+ * Return codes:
+ * 0 - counters match.
+ * @code - counters differ or snapshot failed.
+ */
+static int check_subject_metric(subject_type_t type,
+		const struct metric_expectation *expected, int code)
+{
+	struct attr_lookup_metric_snapshot snapshot;
+	const char *name = subj_val_to_name(type, RULE_FMT_COLON);
+
+	if (attr_lookup_metrics_subject_snapshot(type, &snapshot, 0)) {
+		fprintf(stderr, "[ERROR:%d] subject metric snapshot failed\n",
+			code);
+		return code;
+	}
+	if (snapshot.requests != expected->requests ||
+	    snapshot.lookups != expected->lookups) {
+		fprintf(stderr,
+			"[ERROR:%d] subject %s metrics %llu/%llu != %llu/%llu\n",
+			code, name ? name : "unknown", snapshot.requests,
+			snapshot.lookups, expected->requests,
+			expected->lookups);
+		return code;
+	}
+
+	return 0;
+}
+
+/*
+ * check_object_metric - assert one object attribute metric snapshot.
+ * @type: object attribute to inspect.
+ * @expected: expected request and lookup counts.
+ * @code: test failure code.
+ * Return codes:
+ * 0 - counters match.
+ * @code - counters differ or snapshot failed.
+ */
+static int check_object_metric(object_type_t type,
+		const struct metric_expectation *expected, int code)
+{
+	struct attr_lookup_metric_snapshot snapshot;
+	const char *name = obj_val_to_name(type);
+
+	if (attr_lookup_metrics_object_snapshot(type, &snapshot, 0)) {
+		fprintf(stderr, "[ERROR:%d] object metric snapshot failed\n",
+			code);
+		return code;
+	}
+	if (snapshot.requests != expected->requests ||
+	    snapshot.lookups != expected->lookups) {
+		fprintf(stderr,
+			"[ERROR:%d] object %s metrics %llu/%llu != %llu/%llu\n",
+			code, name ? name : "unknown", snapshot.requests,
+			snapshot.lookups, expected->requests,
+			expected->lookups);
+		return code;
+	}
+
+	return 0;
+}
+
 struct lmdb_record {
 	unsigned int tsource;
 	off_t size;
@@ -455,7 +552,7 @@ static int parse_record(const char *record, struct lmdb_record *parsed)
 {
 	size_t expected_len;
 
-	if (sscanf(record, DATA_FORMAT, &parsed->tsource, &parsed->size,
+	if (sscanf(record, DATA_FORMAT_IN, &parsed->tsource, &parsed->size,
 		parsed->digest) != 3)
 		return 1;
 
@@ -480,8 +577,8 @@ static int test_rpm_accepts_sha512(void)
 		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 		"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-	snprintf(record, sizeof(record), DATA_FORMAT, SRC_RPM, 8192UL,
-		 sha512);
+	snprintf(record, sizeof(record), DATA_FORMAT, (unsigned int)SRC_RPM,
+		 (size_t)8192, sha512);
 	CHECK(parse_record(record, &parsed) == 0, 40,
 	      "[ERROR:40] parse failed for RPM SHA512 digest");
 	CHECK(parsed.alg == FILE_HASH_ALG_SHA512, 41,
@@ -499,8 +596,8 @@ static int test_filedb_rejects_sha512(void)
 		"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 		"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 
-	snprintf(record, sizeof(record), DATA_FORMAT, SRC_FILE_DB, 4096UL,
-		 sha512);
+	snprintf(record, sizeof(record), DATA_FORMAT, (unsigned int)SRC_FILE_DB,
+		 (size_t)4096, sha512);
 	CHECK(parse_record(record, &parsed) != 0, 50,
 	      "[ERROR:50] filedb SHA512 digest unexpectedly accepted");
 	return 0;
@@ -513,8 +610,8 @@ static int test_filedb_accepts_sha256(void)
 	const char *sha256 =
 		"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
-	snprintf(record, sizeof(record), DATA_FORMAT, SRC_FILE_DB, 1024UL,
-		 sha256);
+	snprintf(record, sizeof(record), DATA_FORMAT, (unsigned int)SRC_FILE_DB,
+		 (size_t)1024, sha256);
 	CHECK(parse_record(record, &parsed) == 0, 60,
 	      "[ERROR:60] filedb SHA256 digest rejected");
 	CHECK(parsed.alg == FILE_HASH_ALG_SHA256, 61,
@@ -530,6 +627,161 @@ static int init_caches(unsigned int subj_size, unsigned int obj_size)
 	cfg.obj_cache_size = obj_size;
 	atomic_store_explicit(&needs_flush, false, memory_order_relaxed);
 	return init_event_system(&cfg);
+}
+
+/*
+ * test_attr_lookup_metrics - verify request, miss, dependency, and reset data.
+ * Returns 0 on success, test error code otherwise.
+ */
+static int test_attr_lookup_metrics(void)
+{
+	event_t e = { 0 };
+	s_array subjects;
+	o_array objects;
+	struct attr_lookup_metric_snapshot snapshot;
+	subject_attr_t pid_attr = { .type = PID, .pid = 123 };
+	struct metric_expectation expected;
+	int rc;
+
+	reset_attr_lookup_metrics();
+	CHECK(attr_lookup_metrics_subject_snapshot(PATTERN, &snapshot, 0),
+	      99, "[ERROR:99] pattern should not have attr metrics");
+	CHECK(subject_create(&subjects) == 0, 100,
+	      "[ERROR:100] failed to allocate subject array");
+	CHECK(object_create(&objects) == 0, 101,
+	      "[ERROR:101] failed to allocate object array");
+	e.pid = 123;
+	e.fd = 10;
+	e.s = &subjects;
+	e.o = &objects;
+	e.o->info = stat_file_entry(e.fd);
+	CHECK(e.o->info != NULL, 102,
+	      "[ERROR:102] failed to allocate test file info");
+	CHECK(subject_add(e.s, &pid_attr) == 0, 103,
+	      "[ERROR:103] failed to add cached pid");
+
+	CHECK(get_subj_attr(&e, PID) != NULL, 104,
+	      "[ERROR:104] cached pid lookup failed");
+	CHECK(get_subj_attr(&e, EXE) != NULL, 105,
+	      "[ERROR:105] exe lookup failed");
+	CHECK(get_subj_attr(&e, EXE) != NULL, 106,
+	      "[ERROR:106] cached exe lookup failed");
+	CHECK(get_subj_attr(&e, SUBJ_TRUST) != NULL, 107,
+	      "[ERROR:107] subject trust lookup failed");
+	CHECK(get_obj_attr(&e, PATH) != NULL, 108,
+	      "[ERROR:108] path lookup failed");
+	CHECK(get_obj_attr(&e, PATH) != NULL, 109,
+	      "[ERROR:109] cached path lookup failed");
+	CHECK(get_obj_attr(&e, FTYPE) != NULL, 110,
+	      "[ERROR:110] ftype lookup failed");
+
+	expected = (struct metric_expectation){ 1, 0 };
+	rc = check_subject_metric(PID, &expected, 111);
+	if (rc)
+		return rc;
+	expected = (struct metric_expectation){ 3, 1 };
+	rc = check_subject_metric(EXE, &expected, 112);
+	if (rc)
+		return rc;
+	expected = (struct metric_expectation){ 1, 1 };
+	rc = check_subject_metric(SUBJ_TRUST, &expected, 113);
+	if (rc)
+		return rc;
+	expected = (struct metric_expectation){ 3, 1 };
+	rc = check_object_metric(PATH, &expected, 114);
+	if (rc)
+		return rc;
+	expected = (struct metric_expectation){ 1, 1 };
+	rc = check_object_metric(FTYPE, &expected, 115);
+	if (rc)
+		return rc;
+
+	reset_attr_lookup_metrics();
+	expected = (struct metric_expectation){ 0, 0 };
+	rc = check_subject_metric(EXE, &expected, 116);
+	if (rc)
+		return rc;
+	rc = check_object_metric(PATH, &expected, 117);
+	if (rc)
+		return rc;
+
+	subject_clear(&subjects);
+	object_clear(&objects);
+	return 0;
+}
+
+/*
+ * read_cache_report_line - report one cache counter from event.c.
+ * @label: printable counter label from do_cache_reports().
+ * @value: output location for the parsed counter.
+ *
+ * Returns 0 when @value is populated and 1 on parse or I/O failure.
+ */
+static int read_cache_report_line(const char *label, unsigned long *value)
+{
+	FILE *report;
+	char line[256];
+	char pattern[96];
+	unsigned long parsed;
+
+	if (label == NULL || value == NULL)
+		return 1;
+
+	report = tmpfile();
+	if (report == NULL)
+		return 1;
+
+	do_cache_reports(report);
+	rewind(report);
+	snprintf(pattern, sizeof(pattern), "%s: %%lu", label);
+
+	while (fgets(line, sizeof(line), report)) {
+		if (sscanf(line, pattern, &parsed) == 1) {
+			fclose(report);
+			*value = parsed;
+			return 0;
+		}
+	}
+
+	fclose(report);
+	return 1;
+}
+
+/*
+ * reset_cache_report_counters - clear interval counters in event.c reports.
+ * Returns 0 on success and 1 on I/O failure.
+ */
+static int reset_cache_report_counters(void)
+{
+	FILE *report = tmpfile();
+
+	if (report == NULL)
+		return 1;
+
+	do_cache_reports_reset(report, 1);
+	fclose(report);
+	return 0;
+}
+
+/*
+ * read_object_cache_metric - report an object-cache counter from event.c.
+ * @metric: printable counter label from do_cache_reports(), e.g. "hits".
+ * @value: output location for the parsed counter.
+ *
+ * The helper captures do_cache_reports() into a temporary stream and extracts
+ * a single "Object <metric>: <number>" line for assertions.
+ *
+ * Returns 0 when @value is populated and 1 on parse or I/O failure.
+ */
+static int read_object_cache_metric(const char *metric, unsigned long *value)
+{
+	char label[64];
+
+	if (metric == NULL || value == NULL)
+		return 1;
+
+	snprintf(label, sizeof(label), "Object %s", metric);
+	return read_cache_report_line(label, value);
 }
 
 /*
@@ -624,6 +876,93 @@ static int test_subject_eviction(void)
 }
 
 /*
+ * Verify that a different pid colliding with a pre-STATE_FULL occupant blocks
+ * instead of evicting the occupant, while same-pid and terminal occupants do
+ * not block.
+ */
+static int test_subject_slot_blocks_pre_full_collision(void)
+{
+	struct fanotify_event_metadata meta = { 0 };
+	event_t first = { 0 };
+	unsigned int slot;
+
+	CHECK(init_caches(1, 2) == 0, 70,
+	      "[ERROR:70] init_event_system failed");
+
+	meta.mask = FAN_OPEN_EXEC_PERM;
+	meta.fd = 30;
+	meta.pid = 300;
+	CHECK(new_event(&meta, &first) == 0, 71,
+	      "[ERROR:71] first new_event failed");
+	CHECK(first.s && first.s->info, 72,
+	      "[ERROR:72] subject missing");
+	CHECK(first.s->info->state < STATE_FULL, 73,
+	      "[ERROR:73] subject unexpectedly reached terminal state");
+
+	slot = event_subject_slot(301);
+	CHECK(slot == event_subject_slot(300), 74,
+	      "[ERROR:74] tiny cache did not force a slot collision");
+	CHECK(event_subject_slot_is_blocked(slot, 301) == 1, 75,
+	      "[ERROR:75] colliding BUILDING subject did not block");
+	CHECK(first.s->info->pid == 300, 76,
+	      "[ERROR:76] blocked collision evicted the occupant");
+	CHECK(event_subject_slot_is_blocked(slot, 300) == 0, 77,
+	      "[ERROR:77] same pid should not block itself");
+	CHECK(event_subject_slot_is_unblocked(slot) == 0, 78,
+	      "[ERROR:78] pre-FULL subject reported unblocked");
+
+	first.s->info->state = STATE_FULL;
+	CHECK(event_subject_slot_is_blocked(slot, 301) == 0, 79,
+	      "[ERROR:79] STATE_FULL subject still blocked collision");
+	CHECK(event_subject_slot_is_unblocked(slot) == 1, 80,
+	      "[ERROR:80] STATE_FULL subject did not release slot");
+
+	destroy_event_system();
+	return 0;
+}
+
+/*
+ * Verify that a traced BUILDING occupant is evicted instead of deferring
+ * incoming work indefinitely, and that the eviction is counted.
+ */
+static int test_traced_building_occupant_eviction(void)
+{
+	struct fanotify_event_metadata meta = { 0 };
+	event_t first = { 0 };
+	unsigned long tracer_evictions = 0;
+	unsigned int slot;
+
+	CHECK(init_caches(1, 2) == 0, 90,
+	      "[ERROR:90] init_event_system failed");
+	CHECK(reset_cache_report_counters() == 0, 91,
+	      "[ERROR:91] failed resetting cache report counters");
+
+	meta.mask = FAN_OPEN_EXEC_PERM;
+	meta.fd = 30;
+	meta.pid = 300;
+	CHECK(new_event(&meta, &first) == 0, 92,
+	      "[ERROR:92] first new_event failed");
+	CHECK(first.s && first.s->info, 93,
+	      "[ERROR:93] subject missing");
+
+	slot = event_subject_slot(301);
+	traced_proc_pid = 300;
+	CHECK(event_subject_slot_is_blocked(slot, 301) == 0, 94,
+	      "[ERROR:94] traced BUILDING occupant blocked collision");
+	traced_proc_pid = -1;
+	CHECK(event_subject_slot_is_unblocked(slot) == 1, 95,
+	      "[ERROR:95] traced BUILDING occupant was not evicted");
+	CHECK(read_cache_report_line("Subject BUILDING tracer evictions",
+				     &tracer_evictions) == 0, 96,
+	      "[ERROR:96] failed reading tracer eviction counter");
+	CHECK(tracer_evictions == 1, 97,
+	      "[ERROR:97] tracer eviction counter mismatch");
+
+	destroy_event_system();
+	return 0;
+}
+
+/*
  * Verify that needs_flush triggers an object cache flush so the next lookup
  * allocates a fresh entry.
  */
@@ -632,7 +971,7 @@ static int test_needs_flush_resets_object_cache(void)
 	struct fanotify_event_metadata meta = { 0 };
 	event_t first = { 0 };
 	event_t second = { 0 };
-	o_array *cached_object;
+	unsigned long object_hits = 0, object_misses = 0;
 
 	CHECK(init_caches(4, 1) == 0, 30,
 	      "[ERROR:30] init_event_system failed");
@@ -642,8 +981,7 @@ static int test_needs_flush_resets_object_cache(void)
 	meta.pid = 400;
 	CHECK(new_event(&meta, &first) == 0, 31,
 	      "[ERROR:31] first new_event failed");
-	cached_object = first.o;
-	CHECK(cached_object != NULL, 32, "[ERROR:32] object missing");
+	CHECK(first.o != NULL, 32, "[ERROR:32] object missing");
 
 	atomic_store_explicit(&needs_flush, true, memory_order_relaxed);
 	meta.mask = FAN_OPEN_PERM;
@@ -653,8 +991,14 @@ static int test_needs_flush_resets_object_cache(void)
 	      "[ERROR:34] needs_flush not cleared");
 	CHECK(second.s == first.s, 35,
 	      "[ERROR:35] subject cache should reuse same entry");
-	CHECK(second.o != cached_object, 36,
-	      "[ERROR:36] object cache not flushed");
+	CHECK(read_object_cache_metric("hits", &object_hits) == 0, 36,
+	      "[ERROR:36] failed reading object cache hits");
+	CHECK(read_object_cache_metric("misses", &object_misses) == 0, 37,
+	      "[ERROR:37] failed reading object cache misses");
+	CHECK(object_hits == 0, 38,
+	      "[ERROR:38] object cache flush should reset hit counter");
+	CHECK(object_misses == 1, 39,
+	      "[ERROR:39] object cache flush should force a cache miss");
 
 	destroy_event_system();
 	return 0;
@@ -677,11 +1021,23 @@ int main(void)
 	if (rc)
 		return rc;
 
+	rc = test_attr_lookup_metrics();
+	if (rc)
+		return rc;
+
 	rc = test_reopen_skip_path();
 	if (rc)
 		return rc;
 
 	rc = test_subject_eviction();
+	if (rc)
+		return rc;
+
+	rc = test_subject_slot_blocks_pre_full_collision();
+	if (rc)
+		return rc;
+
+	rc = test_traced_building_occupant_eviction();
 	if (rc)
 		return rc;
 
@@ -691,4 +1047,3 @@ int main(void)
 
 	return 0;
 }
-

@@ -1,0 +1,5 @@
+# The deb backend of fapolicyd intentionally uses dpkg's database
+# to track trusted files. This is a documented and core feature
+# of fapolicyd on Debian.
+fapolicyd: uses-dpkg-database-directly [usr/sbin/fapolicyd]
+fapolicyd: uses-dpkg-database-directly [usr/sbin/fapolicyd-cli]

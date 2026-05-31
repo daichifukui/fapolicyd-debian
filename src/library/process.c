@@ -33,6 +33,7 @@
 #include <unistd.h>
 #include <string.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <sys/stat.h>
 #include "process.h"
 #include "file.h"
@@ -88,6 +89,8 @@ struct proc_info *stat_proc_entry(pid_t pid)
 		// Make all paths empty
 		info->path1 = NULL;
 		info->path2 = NULL;
+		info->building_started_ns = 0;
+		info->building_event_count = 0;
 		info->state = STATE_COLLECTING;
 		info->elf_info = 0;
 
@@ -99,6 +102,9 @@ struct proc_info *stat_proc_entry(pid_t pid)
 
 void clear_proc_info(struct proc_info *info)
 {
+	if (info == NULL)
+		return;
+
 	free(info->path1);
 	free(info->path2);
 	info->path1 = NULL;
@@ -159,9 +165,14 @@ char *get_program_from_pid(pid_t pid, size_t blen, char *buf)
 
 	// strlen(" deleted") == 10
 	if (len > 10 && buf[len-1] == ')') {
+		struct stat sb;
 
-		if (strcmp(&buf[len - 10], " (deleted)") == 0)
+		if (strcmp(&buf[len - 10], " (deleted)") == 0 &&
+		    stat(buf, &sb) != 0) {
 			buf[len - 10] = '\0';
+			// reset errno back to 0 so it does not confuse get_subj_attr()
+			if (errno == ENOENT) errno = 0;
+		}
 	}
 
 	return buf;
@@ -171,6 +182,9 @@ char *get_program_from_pid(pid_t pid, size_t blen, char *buf)
 char *get_type_from_pid(pid_t pid, size_t blen, char *buf)
 {
 	int fd;
+	const char *type_path;
+	char fd_path[64];
+	char exe_path[PATH_MAX];
 
 	if (blen == 0)
 		return NULL;
@@ -181,6 +195,20 @@ char *get_type_from_pid(pid_t pid, size_t blen, char *buf)
 		const char *ptr;
 		struct stat sb;
 		struct file_info i;
+		int len;
+		ssize_t path_len;
+
+		type_path = path;
+		// Resolve through our fd so the type hint matches the opened file.
+		len = snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", fd);
+		if (len > 0 && (size_t)len < sizeof(fd_path)) {
+			path_len = readlink(fd_path, exe_path,
+					    sizeof(exe_path) - 1);
+			if (path_len > 0) {
+				exe_path[path_len] = '\0';
+				type_path = exe_path;
+			}
+		}
 
 		// We have to wait for stat to finish so we can set file_info values
 		// for get_file_type_from_fd.
@@ -189,7 +217,7 @@ char *get_type_from_pid(pid_t pid, size_t blen, char *buf)
 			i.mode = sb.st_mode;
 			i.size = sb.st_size;
 
-			ptr = get_file_type_from_fd(fd, &i, path, blen, buf);
+			ptr = get_file_type_from_fd(fd, &i, type_path, blen, buf);
 			close(fd);
 			return (char *)ptr;
 		}
@@ -250,8 +278,70 @@ int get_program_sessionid_from_pid(pid_t pid)
 }
 
 /*
- * read_proc_status - Collect selected fields from /proc/<pid>/status.
- * @pid: identifier of the process to inspect
+ * append_group_from_text - Parse one gid token and append it to a set.
+ * @groups: attribute set receiving parsed gids
+ * @text: NUL-terminated text expected to contain one numeric gid
+ *
+ * The helper follows project conversion rules by clearing errno before
+ * strtoul() and checking errno afterward.  Non-numeric or out-of-range
+ * values are ignored.
+ */
+static void append_group_from_text(attr_sets_entry_t *groups, const char *text)
+{
+	char *end = NULL;
+	unsigned long value;
+
+	if (text == NULL || *text == '\0')
+		return;
+
+	errno = 0;
+	value = strtoul(text, &end, 10);
+	if (errno || end == text || *end != '\0' || value > UINT_MAX)
+		return;
+
+	attr_set_append_int(groups, (int64_t)value);
+}
+
+/*
+ * consume_groups_fragment - Parse a fragment from /proc/<pid>/status Groups.
+ * @groups: attribute set receiving parsed gids
+ * @fragment: text fragment containing part (or all) of Groups payload
+ * @line_complete: non-zero when this fragment ends the Groups line
+ * @partial: carry buffer for tokens split across fragments
+ * @partial_len: in/out length of bytes currently stored in @partial
+ *
+ * The helper consumes gid tokens from @fragment while preserving a trailing
+ * partial token when the line is split across read chunks.  Parsed gids are
+ * appended to @groups when complete numeric tokens are seen.
+ */
+static void consume_groups_fragment(attr_sets_entry_t *groups,
+		const char *fragment, int line_complete,
+		char *partial, size_t *partial_len)
+{
+	for (const char *p = fragment; *p && *p != '\n'; p++) {
+		if (isdigit((unsigned char)*p)) {
+			if (*partial_len < 31)
+				partial[(*partial_len)++] = *p;
+			continue;
+		}
+
+		if (*partial_len) {
+			partial[*partial_len] = '\0';
+			append_group_from_text(groups, partial);
+			*partial_len = 0;
+		}
+	}
+
+	if (line_complete && *partial_len) {
+		partial[*partial_len] = '\0';
+		append_group_from_text(groups, partial);
+		*partial_len = 0;
+	}
+}
+
+/*
+ * read_proc_status_fd - Parse selected fields from a status-like stream.
+ * @fd: descriptor positioned at the beginning of proc status content
  * @fields: bitmap of PROC_STAT_* flags describing desired data
  * @info: storage describing the results for the requested fields
  *
@@ -260,12 +350,15 @@ int get_program_sessionid_from_pid(pid_t pid)
  * before new values are recorded.  The function returns 0 on success and
  * -1 when the status file cannot be processed.
  */
-int read_proc_status(pid_t pid, unsigned int fields,
-		     struct proc_status_info *info)
+int read_proc_status_fd(int fd, unsigned int fields,
+		struct proc_status_info *info)
 {
 	char buf[80];
-	int fd, rc = 0;
+	char gid_partial[32];
+	int rc = 0;
+	int in_groups_line = 0;
 	unsigned int found = 0;
+	size_t gid_partial_len = 0;
 
 	if (info == NULL || fields == 0)
 		return 0;
@@ -273,26 +366,22 @@ int read_proc_status(pid_t pid, unsigned int fields,
 	// Initialize info struct
 	if (fields & PROC_STAT_UID) {
 		if (info->uid) {
-			destroy_attr_set(info->uid);
-			free(info->uid);
+			attr_set_destroy(info->uid);
 			info->uid = NULL;
 		}
-		info->uid = init_standalone_set(UNSIGNED);
+		info->uid = attr_set_create(NULL, UNSIGNED);
 		if (info->uid == NULL)
 			return -1;
 	}
 	if (fields & PROC_STAT_GID) {
 		if (info->groups) {
-			destroy_attr_set(info->groups);
-			free(info->groups);
+			attr_set_destroy(info->groups);
 			info->groups = NULL;
-
 		}
-		info->groups = init_standalone_set(UNSIGNED);
+		info->groups = attr_set_create(NULL, UNSIGNED);
 		if (info->groups == NULL) {
 			if (fields & PROC_STAT_UID) {
-				destroy_attr_set(info->uid);
-				free(info->uid);
+				attr_set_destroy(info->uid);
 				info->uid = NULL;
 			}
 			return -1;
@@ -304,34 +393,44 @@ int read_proc_status(pid_t pid, unsigned int fields,
 	}
 	if (fields & PROC_STAT_PPID)
 		info->ppid = -1;
+	if (fields & PROC_STAT_TRACER)
+		info->tracer_state = PROC_TRACER_UNKNOWN;
 
-	const char *path = proc_path(pid, "/status");
-	fd = open(path, O_RDONLY|O_CLOEXEC);
 	if (fd < 0) {
 		if (fields & PROC_STAT_UID) {
-			destroy_attr_set(info->uid);
-			free(info->uid);
+			attr_set_destroy(info->uid);
 			info->uid = NULL;
 		}
 		if (fields & PROC_STAT_GID) {
-			destroy_attr_set(info->groups);
-			free(info->groups);
+			attr_set_destroy(info->groups);
 			info->groups = NULL;
 		}
 		return -1;
 	}
 
 	fd_fgets_state_t *st = fd_fgets_init();
-	if (st == NULL) {
-		close(fd);
+	if (st == NULL)
 		return -1;
-	}
 
 	do {
 		rc = fd_fgets_r(st, buf, sizeof(buf), fd);
 		if (rc == -1)
 			break;
 		else if (rc > 0) {
+			int line_complete = buf[rc - 1] == '\n';
+
+			if ((fields & PROC_STAT_GID) && in_groups_line) {
+				if (info->groups)
+					consume_groups_fragment(info->groups, buf,
+						line_complete, gid_partial,
+						&gid_partial_len);
+				if (line_complete) {
+					found |= PROC_STAT_GID;
+					in_groups_line = 0;
+				}
+				continue;
+			}
+
 			if ((fields & PROC_STAT_COMM) &&
 				    info->comm == NULL &&
 				    memcmp(buf, "Name:", 5) == 0) {
@@ -356,6 +455,17 @@ int read_proc_status(pid_t pid, unsigned int fields,
 				found |= PROC_STAT_PPID;
 				continue;
 			}
+			if ((fields & PROC_STAT_TRACER) &&
+				    info->tracer_state == PROC_TRACER_UNKNOWN &&
+				    memcmp(buf, "TracerPid:", 10) == 0) {
+				long value;
+				if (sscanf(buf, "TracerPid: %ld", &value) == 1)
+					info->tracer_state = value > 0 ?
+						PROC_TRACER_TRACED :
+						PROC_TRACER_NOT_TRACED;
+				found |= PROC_STAT_TRACER;
+				continue;
+			}
 			/*
 			 * UID/GID credentials may differ between the real,
 			 * effective, saved, and filesystem slots. Cache all
@@ -363,7 +473,7 @@ int read_proc_status(pid_t pid, unsigned int fields,
 			 * possible identities during matching.
 			 */
 			if ((fields & PROC_STAT_UID) &&
-			    is_attr_set_empty(info->uid) &&
+			    attr_set_empty(info->uid) &&
 			    memcmp(buf, "Uid:", 4) == 0) {
 				unsigned int real_uid = 0, eff_uid = 0;
 				unsigned int saved_uid = 0, fs_uid = 0;
@@ -373,20 +483,20 @@ int read_proc_status(pid_t pid, unsigned int fields,
 						 &saved_uid, &fs_uid);
 				if (info->uid) {
 					if (fields_read >= 1)
-						append_int_attr_set(info->uid,
+						attr_set_append_int(info->uid,
 							(int64_t)real_uid);
 					if (fields_read >= 2)
-						append_int_attr_set(info->uid,
+						attr_set_append_int(info->uid,
 							(int64_t)eff_uid);
 					if (fields_read >= 4)
-						append_int_attr_set(info->uid,
+						attr_set_append_int(info->uid,
 							(int64_t)fs_uid);
 				}
 				found |= PROC_STAT_UID;
 				continue;
 			}
 			if ((fields & PROC_STAT_GID) &&
-			    is_attr_set_empty(info->groups) &&
+			    attr_set_empty(info->groups) &&
 			    memcmp(buf, "Gid:", 4) == 0) {
 				unsigned int real_gid = 0, eff_gid = 0;
 				unsigned int saved_gid = 0, fs_gid = 0;
@@ -396,13 +506,13 @@ int read_proc_status(pid_t pid, unsigned int fields,
 						&saved_gid, &fs_gid);
 				if (info->groups) {
 					if (fields_read >= 1)
-					    append_int_attr_set(info->groups,
+					    attr_set_append_int(info->groups,
 							(int64_t)real_gid);
 					if (fields_read >= 2)
-					    append_int_attr_set(info->groups,
+					    attr_set_append_int(info->groups,
 							(int64_t)eff_gid);
 					if (fields_read >= 4)
-					    append_int_attr_set(info->groups,
+					    attr_set_append_int(info->groups,
 							(int64_t)fs_gid);
 				}
 				// Not marking found - wait for supplemental
@@ -417,18 +527,16 @@ int read_proc_status(pid_t pid, unsigned int fields,
 			if ((fields & PROC_STAT_GID) &&
 			    memcmp(buf, "Groups:", 7) == 0) {
 				if (info->groups) {
-					char *data = buf + 7;
-					int offset;
-					unsigned int gid;
-
-					while (sscanf(data,
-						" %u%n", &gid, &offset) == 1) {
-					      data += offset;
-					      append_int_attr_set(info->groups,
-								(int64_t)gid);
-					}
+					consume_groups_fragment(info->groups, buf + 7,
+						line_complete, gid_partial,
+						&gid_partial_len);
 				}
-				found |= PROC_STAT_GID;
+				if (line_complete)
+					found |= PROC_STAT_GID;
+				else {
+					in_groups_line = 1;
+					continue;
+				}
 				continue;
 			}
 		}
@@ -436,9 +544,32 @@ int read_proc_status(pid_t pid, unsigned int fields,
 	} while (!fd_fgets_eof_r(st) && rc > 0 && found != fields);
 
 	fd_fgets_destroy(st);
-	close(fd);
 
 	return 0;
+}
+
+
+/*
+ * read_proc_status - Open and parse selected fields from /proc/<pid>/status.
+ * @pid: identifier of the process to inspect
+ * @fields: bitmap of PROC_STAT_* flags describing desired data
+ * @info: storage describing the results for the requested fields
+ *
+ * Return: 0 on success, -1 if status cannot be opened or parsed.
+ */
+int read_proc_status(pid_t pid, unsigned int fields,
+		     struct proc_status_info *info)
+{
+	int fd, rc;
+	const char *path = proc_path(pid, "/status");
+
+	fd = open(path, O_RDONLY|O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+
+	rc = read_proc_status_fd(fd, fields, info);
+	close(fd);
+	return rc;
 }
 
 
@@ -448,17 +579,18 @@ int check_environ_from_pid(pid_t pid)
 	int rc = -1;
 	char *line = NULL;
 	size_t len = 0;
+	ssize_t nread;
 	FILE *f;
 
 	const char *path = proc_path(pid, "/environ");
 	f = fopen(path, "rt");
 	if (f) {
 		__fsetlocking(f, FSETLOCKING_BYCALLER);
-		while (getline(&line, &len, f) != -1) {
-			char *match = strstr(line, "LD_PRELOAD");
-			if (!match)
-				match = strstr(line, "LD_AUDIT");
-			if (match) {
+		while ((nread = getdelim(&line, &len, '\0', f)) != -1) {
+			if (nread < 2)
+				continue;
+			if (strncmp(line, "LD_PRELOAD=", 11) == 0 ||
+			    strncmp(line, "LD_AUDIT=", 9) == 0) {
 				rc = 1;
 				break;
 			}
@@ -470,4 +602,3 @@ int check_environ_from_pid(pid_t pid)
 	}
 	return rc;
 }
-
