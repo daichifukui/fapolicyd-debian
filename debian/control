@@ -4,6 +4,7 @@ Uploaders: Fukui Daichi <a.dog.will.talk@akane.waseda.jp>
 Section: utils
 Build-Depends: debhelper-compat (= 13),
 	       dh-exec,
+	       dh-sequence-installsysusers,
 	       libudev-dev,
 	       libssl-dev,
 	       libcap-ng-dev,
@@ -21,7 +22,7 @@ Package: fapolicyd
 Architecture: linux-any
 Depends: ${misc:Depends},
          ${shlibs:Depends}
-Pre-Depends: ${misc:Pre-Depends}, adduser
+Pre-Depends: ${misc:Pre-Depends}
 Description: File Access Policy Daemon
  Fapolicyd is a userspace daemon that determines access rights to files
  based on a trust database and file or process attributes.
