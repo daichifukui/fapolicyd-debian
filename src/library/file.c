@@ -43,6 +43,7 @@
 
 #include "file.h"
 #include "database.h"
+#include "decision-context.h"
 #include "decision-timing.h"
 #include "paths.h"
 #include "message.h"
@@ -52,12 +53,6 @@
 // Local defines
 #define IMA_XATTR_DIGEST_NG 0x04	// security/integrity/integrity.h
 
-// Local variables
-static struct udev *udev;
-magic_t magic_fast, magic_full;
-struct cache { dev_t device; const char *devname; };
-static struct cache c = { 0, NULL };
-
 // Local declarations
 static ssize_t safe_read(int fd, char *buf, size_t size)
 				__attr_access ((__write_only__, 2, 3));
@@ -65,6 +60,7 @@ static char *get_program_cwd_from_pid(pid_t pid, size_t blen, char *buf)
 				__attr_access ((__write_only__, 3, 2));
 static void resolve_path(const char *pcwd, char *path, size_t len)
 				__attr_access ((__write_only__, 2, 3));
+static file_init_status_t file_init_failure;
 
 // readelf -l path-to-app | grep 'Requesting' | cut -d':' -f2 | tr -d ' ]';
 static const char *interpreters[] = {
@@ -95,13 +91,23 @@ static inline void rewind_fd(int fd)
 // Initialize what we can now so that its not done each call
 int file_init(void)
 {
+	struct decision_context *ctx = decision_context_current();
+
+	decision_context_close_file_helpers(ctx);
+
 	// Setup udev
-	udev = udev_new();
+	ctx->file_udev = udev_new();
 
 	// Setup libmagic
 	unsetenv("MAGIC");
+	if (file_init_failure == FILE_INIT_MAGIC_FAST_OPEN_FAILED) {
+		msg(LOG_ERR, "Unable to init fast libmagic");
+		decision_context_close_file_helpers(ctx);
+		return FILE_INIT_MAGIC_FAST_OPEN_FAILED;
+	}
+
 	// Fast magic: minimal rules, all expensive checks disabled
-	magic_fast = magic_open(
+	ctx->magic_fast = magic_open(
 		MAGIC_MIME |
 		MAGIC_ERROR |
 		MAGIC_NO_CHECK_CDF |
@@ -112,44 +118,68 @@ int file_init(void)
 		MAGIC_NO_CHECK_TOKENS |    /* Skip text tokens */
 		MAGIC_NO_CHECK_JSON        /* Skip JSON validation */
 		);
-	if (magic_fast == NULL) {
-		msg(LOG_ERR, "Unable to init libmagic");
-		return 1;
+	if (ctx->magic_fast == NULL) {
+		msg(LOG_ERR, "Unable to init fast libmagic");
+		decision_context_close_file_helpers(ctx);
+		return FILE_INIT_MAGIC_FAST_OPEN_FAILED;
 	}
 
 	// Load only essential magic rules
-	if (magic_load(magic_fast, MAGIC_PATH) != 0) {
+	if (file_init_failure == FILE_INIT_MAGIC_FAST_LOAD_FAILED) {
 		msg(LOG_ERR, "Unable to load fast magic database");
-		magic_close(magic_fast);
-		return 2;
+		decision_context_close_file_helpers(ctx);
+		return FILE_INIT_MAGIC_FAST_LOAD_FAILED;
+	}
+	if (magic_load(ctx->magic_fast, MAGIC_PATH) != 0) {
+		msg(LOG_ERR, "Unable to load fast magic database");
+		decision_context_close_file_helpers(ctx);
+		return FILE_INIT_MAGIC_FAST_LOAD_FAILED;
 	}
 
 	// Full magic: normal operation
-	magic_full = magic_open(MAGIC_MIME|MAGIC_ERROR|MAGIC_NO_CHECK_CDF|
+	if (file_init_failure == FILE_INIT_MAGIC_FULL_OPEN_FAILED) {
+		msg(LOG_ERR, "Unable to init full libmagic");
+		decision_context_close_file_helpers(ctx);
+		return FILE_INIT_MAGIC_FULL_OPEN_FAILED;
+	}
+	ctx->magic_full = magic_open(MAGIC_MIME|MAGIC_ERROR|MAGIC_NO_CHECK_CDF|
 			MAGIC_NO_CHECK_ELF);
-	if (magic_full == NULL) {
-		msg(LOG_ERR, "Unable to init libmagic");
-		magic_close(magic_fast);
-		return 3;
+	if (ctx->magic_full == NULL) {
+		msg(LOG_ERR, "Unable to init full libmagic");
+		decision_context_close_file_helpers(ctx);
+		return FILE_INIT_MAGIC_FULL_OPEN_FAILED;
 	}
 	// System default
-	if (magic_load(magic_full, NULL) != 0) {
+	if (file_init_failure == FILE_INIT_MAGIC_FULL_LOAD_FAILED) {
 		msg(LOG_ERR, "Unable to load default magic database");
-		magic_close(magic_fast);
-		magic_close(magic_full);
-		return 4;
+		decision_context_close_file_helpers(ctx);
+		return FILE_INIT_MAGIC_FULL_LOAD_FAILED;
 	}
-	return 0;
+	if (magic_load(ctx->magic_full, NULL) != 0) {
+		msg(LOG_ERR, "Unable to load default magic database");
+		decision_context_close_file_helpers(ctx);
+		return FILE_INIT_MAGIC_FULL_LOAD_FAILED;
+	}
+	return FILE_INIT_OK;
 }
 
 
 // Release memory during shutdown
 void file_close(void)
 {
-	udev_unref(udev);
-	magic_close(magic_fast);
-	magic_close(magic_full);
-	free((void *)c.devname);
+	decision_context_close_file_helpers(decision_context_current());
+}
+
+
+/*
+ * file_init_failure_for_tests - request one file_init() fault injection.
+ * @failure: file_init_status_t value to return, or FILE_INIT_OK to disable.
+ *
+ * Returns nothing.
+ */
+void file_init_failure_for_tests(file_init_status_t failure)
+{
+	file_init_failure = failure;
 }
 
 
@@ -361,6 +391,46 @@ struct file_info *stat_file_entry(int fd)
 		return info;
 	}
 	return NULL;
+}
+
+/*
+ * open_verified_regular_file - open a regular file matching prior stat data.
+ * @path: pathname to open.
+ * @expected: stat data collected before reopening @path.
+ * @opened: receives stat data for the opened descriptor.
+ *
+ * O_NOFOLLOW and O_NONBLOCK prevent a replacement symlink or FIFO from
+ * redirecting or stalling the caller. Comparing the opened inode to the
+ * prior stat result rejects a pathname replacement before inspection.
+ *
+ * Returns an owned descriptor on success, or -1 with errno set on failure.
+ */
+int open_verified_regular_file(const char *path, const struct stat *expected,
+	struct stat *opened)
+{
+	int fd, saved_errno;
+
+	fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+	if (fd < 0)
+		return -1;
+
+	if (fstat(fd, opened)) {
+		saved_errno = errno;
+		goto error;
+	}
+	if (S_ISREG(opened->st_mode) == 0 ||
+	    opened->st_dev != expected->st_dev ||
+	    opened->st_ino != expected->st_ino) {
+		saved_errno = ESTALE;
+		goto error;
+	}
+
+	return fd;
+
+error:
+	close(fd);
+	errno = saved_errno;
+	return -1;
 }
 
 
@@ -587,19 +657,26 @@ char *get_file_from_fd(int fd, pid_t pid, size_t blen, char *buf)
 
 char *get_device_from_stat(unsigned int device, size_t blen, char *buf)
 {
+	struct decision_context *ctx = decision_context_current();
+	struct file_device_cache *cache = &ctx->device_cache;
 	struct udev_device *dev;
 	const char *node;
 
-	if (c.device) {
-		if (c.device == device) {
-			strncpy(buf, c.devname, blen-1);
+	if (cache->device) {
+		if (cache->device == device) {
+			strncpy(buf, cache->devname, blen-1);
 			buf[blen-1] = 0;
 			return buf;
 		}
 	}
 
+	if (ctx->file_udev == NULL)
+		return NULL;
+
 	// Create udev_device from the dev_t obtained from stat
-	dev = udev_device_new_from_devnum(udev, 'b', device);
+	dev = udev_device_new_from_devnum(ctx->file_udev, 'b', device);
+	if (dev == NULL)
+		return NULL;
 	node = udev_device_get_devnode(dev);
 	if (node == NULL) {
 		udev_device_unref(dev);
@@ -610,9 +687,12 @@ char *get_device_from_stat(unsigned int device, size_t blen, char *buf)
 	udev_device_unref(dev);
 
 	// Update saved values
-	free((void *)c.devname);
-	c.device = device;
-	c.devname = strdup(buf);
+	free(cache->devname);
+	cache->devname = strdup(buf);
+	if (cache->devname)
+		cache->device = device;
+	else
+		cache->device = 0;
 
 	return buf;
 }
@@ -864,7 +944,6 @@ const char *extract_shebang_interpreter(const char *data, size_t len,
 			} else if (is_env_assignment_token(tok, end)) {
 				/* NAME=VALUE tokens are not interpreters. */
 			} else {
-				p = tok;
 				break;
 			}
 
@@ -1055,10 +1134,9 @@ const char *detect_text_format(const char *hdr, size_t len)
 	/* Skip UTF-8 BOM if present */
 	const char *p = hdr;
 	const char *end = hdr + len;
-	if (len >= 3 &&
-	   (unsigned char)hdr[0] == 0xEF &&
-	   (unsigned char)hdr[1] == 0xBB &&
-	   (unsigned char)hdr[2] == 0xBF)
+	if ((unsigned char)hdr[0] == 0xEF &&
+	    (unsigned char)hdr[1] == 0xBB &&
+	    (unsigned char)hdr[2] == 0xBF)
 		p += 3;
 
 	/* Skip leading whitespace */
@@ -1073,7 +1151,7 @@ const char *detect_text_format(const char *hdr, size_t len)
 	/* HTML */
 	if (remaining >= 14 && strncasecmp(p, "<!DOCTYPE html", 14) == 0)
 		return "text/html";
-	if (remaining >= 5 && strncasecmp(p, "<html", 5) == 0)
+	if (strncasecmp(p, "<html", 5) == 0)
 		return "text/html";
 
 	return NULL;
@@ -1086,11 +1164,12 @@ const char *detect_text_format(const char *hdr, size_t len)
 char *get_file_type_from_fd(int fd, const struct file_info *i, const char *path,
 	size_t blen, char *buf)
 {
+	struct decision_context *ctx = decision_context_current();
 	const char *ptr;
 	char header[512 + 1];
 	size_t header_len = 0;
 	ssize_t header_read;
-	uint32_t elf = 0;
+	uint32_t elf;
 	struct decision_timing_span timing;
 	struct decision_timing_span fast_timing;
 	struct decision_timing_span gather_timing;
@@ -1184,15 +1263,18 @@ char *get_file_type_from_fd(int fd, const struct file_info *i, const char *path,
 	decision_timing_stage_end(&fast_timing);
 
 	// Use libmagic when in-house classification did not identify the object.
+	if (ctx->magic_fast == NULL || ctx->magic_full == NULL)
+		return NULL;
+
 	decision_timing_mime_stage_begin(
 		DECISION_TIMING_MIME_LIBMAGIC_FALLBACK, &timing);
-	ptr = magic_descriptor(magic_fast, fd);
+	ptr = magic_descriptor(ctx->magic_fast, fd);
 	if (ptr == NULL ||
-	    (ptr && (memcmp(ptr, "text/plain", 10) == 0 ||
-		    memcmp(ptr, "application/octet-stream", 24) == 0))) {
+	    memcmp(ptr, "text/plain", 10) == 0 ||
+	    memcmp(ptr, "application/octet-stream", 24) == 0) {
 		// Fall back to the whole database lookup
 		rewind_fd(fd);
-		ptr = magic_descriptor(magic_full, fd);
+		ptr = magic_descriptor(ctx->magic_full, fd);
 		if (ptr == NULL) {
 			decision_timing_stage_end(&timing);
 			return NULL;
@@ -1395,14 +1477,14 @@ int get_ima_hash(int fd, file_hash_alg_t *alg, char *sha)
 }
 
 
-static unsigned char e_ident[EI_NIDENT];
-static inline ssize_t read_preliminary_header(int fd)
+static inline ssize_t read_preliminary_header(int fd, unsigned char *e_ident)
 {
 	return safe_read(fd, (char *)e_ident, EI_NIDENT);
 }
 
 
-static Elf32_Ehdr *read_header32(int fd, Elf32_Ehdr *ptr)
+static Elf32_Ehdr *read_header32(int fd, Elf32_Ehdr *ptr,
+				 const unsigned char *e_ident)
 {
 	memcpy(ptr->e_ident, e_ident, EI_NIDENT);
 	ssize_t rc = safe_read(fd, (char *)ptr + EI_NIDENT,
@@ -1413,7 +1495,8 @@ static Elf32_Ehdr *read_header32(int fd, Elf32_Ehdr *ptr)
 }
 
 
-static Elf64_Ehdr *read_header64(int fd, Elf64_Ehdr *ptr)
+static Elf64_Ehdr *read_header64(int fd, Elf64_Ehdr *ptr,
+				 const unsigned char *e_ident)
 {
 	memcpy(ptr->e_ident, e_ident, EI_NIDENT);
 	ssize_t rc = safe_read(fd, (char *)ptr + EI_NIDENT,
@@ -1496,10 +1579,11 @@ static int looks_like_text_script(int fd)
 // size is the file size from fstat done when event was received
 uint32_t gather_elf(int fd, off_t size)
 {
+	unsigned char e_ident[EI_NIDENT];
 	uint32_t info = 0;
 	ssize_t rc;
 
-	rc = read_preliminary_header(fd);
+	rc = read_preliminary_header(fd, e_ident);
 	if (rc < 2)
 		goto rewind_out;
 
@@ -1527,7 +1611,7 @@ uint32_t gather_elf(int fd, off_t size)
 		Elf32_Phdr *ph_tbl = NULL;
 		Elf32_Ehdr hdr_buf;
 
-		Elf32_Ehdr *hdr = read_header32(fd, &hdr_buf);
+		Elf32_Ehdr *hdr = read_header32(fd, &hdr_buf, e_ident);
 		if (hdr == NULL) {
 			info |= HAS_ERROR;
 			goto rewind_out;
@@ -1543,8 +1627,12 @@ uint32_t gather_elf(int fd, off_t size)
 
 		// Look for program header information
 		// We want to do a basic size check to make sure
-		unsigned long sz =
-			(unsigned)hdr->e_phentsize * (unsigned)hdr->e_phnum;
+		/*
+		 * Promote before multiplying so malformed headers cannot
+		 * wrap in unsigned int before the bounds check.
+		 */
+		unsigned long sz = (unsigned long)hdr->e_phentsize *
+			(unsigned long)hdr->e_phnum;
 
 		// Program headers are meaning for executable & shared obj only
 		if (sz == 0 && type == ET_REL)
@@ -1629,17 +1717,19 @@ uint32_t gather_elf(int fd, off_t size)
 				if (ph_tbl[i].p_filesz > size)
 					goto err_out32;
 
+				num = ph_tbl[i].p_filesz / sizeof(Elf32_Dyn);
+				if (num > 1000)
+					goto err_out32;
+				if (num == 0)
+					continue;
+
 				Elf32_Dyn *dyn_tbl = malloc(ph_tbl[i].p_filesz);
+				if (dyn_tbl == NULL)
+					goto err_out32;
 
 				if((unsigned int)lseek(fd, ph_tbl[i].p_offset,
 							SEEK_SET) !=
 						ph_tbl[i].p_offset) {
-					free(dyn_tbl);
-					goto err_out32;
-				}
-
-				num = ph_tbl[i].p_filesz / sizeof(Elf32_Dyn);
-				if (num > 1000) {
 					free(dyn_tbl);
 					goto err_out32;
 				}
@@ -1682,7 +1772,7 @@ done32_obj:
 		Elf64_Phdr *ph_tbl;
 		Elf64_Ehdr hdr_buf;
 
-		Elf64_Ehdr *hdr = read_header64(fd, &hdr_buf);
+		Elf64_Ehdr *hdr = read_header64(fd, &hdr_buf, e_ident);
 		if (hdr == NULL) {
 			info |= HAS_ERROR;
 			goto rewind_out;
@@ -1698,8 +1788,12 @@ done32_obj:
 
 		// Look for program header information
 		// We want to do a basic size check to make sure
-		unsigned long sz =
-			(unsigned)hdr->e_phentsize * (unsigned)hdr->e_phnum;
+		/*
+		 * Promote before multiplying so malformed headers cannot
+		 * wrap in unsigned int before the bounds check.
+		 */
+		unsigned long sz = (unsigned long)hdr->e_phentsize *
+			(unsigned long)hdr->e_phnum;
 
 		// Program headers are meaning for executable & shared obj only
 		if (sz == 0 && type == ET_REL)
@@ -1784,16 +1878,19 @@ done32_obj:
 				if (ph_tbl[i].p_filesz>(long unsigned int)size)
 					goto err_out64;
 
+				num = ph_tbl[i].p_filesz / sizeof(Elf64_Dyn);
+				if (num > 1000)
+					goto err_out64;
+				if (num == 0)
+					continue;
+
 				Elf64_Dyn *dyn_tbl = malloc(ph_tbl[i].p_filesz);
+				if (dyn_tbl == NULL)
+					goto err_out64;
 
 				if ((unsigned int)lseek(fd, ph_tbl[i].p_offset,
 							SEEK_SET) !=
 						ph_tbl[i].p_offset) {
-					free(dyn_tbl);
-					goto err_out64;
-				}
-				num = ph_tbl[i].p_filesz / sizeof(Elf64_Dyn);
-				if (num > 1000) {
 					free(dyn_tbl);
 					goto err_out64;
 				}

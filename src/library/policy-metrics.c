@@ -12,32 +12,28 @@
 #include "config.h"
 #include <stdatomic.h>
 #include <string.h>
+#include <time.h>
+#include "decision-context.h"
 #include "event.h"
 #include "policy-metrics.h"
 
-static atomic_ulong allowed = 0, denied = 0;
-static atomic_ulong allowed_by_rule;
-static atomic_ulong allowed_by_fallthrough;
-static atomic_ulong fallthrough_open;
-static atomic_ulong fallthrough_execute;
-static atomic_ulong fallthrough_trusted;
-static atomic_ulong fallthrough_untrusted;
-static atomic_ulong fallthrough_trust_unknown;
-static atomic_ulong fallthrough_executable;
-static atomic_ulong fallthrough_programmatic;
-static atomic_ulong fallthrough_sharedlib;
-static atomic_ulong fallthrough_unknown_ftype;
-static atomic_ulong fallthrough_other_ftype;
 static atomic_uint ruleset_generation;
+static atomic_llong ruleset_effective_since;
 
 /*
- * policy_metrics_record_ruleset_update - count a published policy generation.
+ * policy_metrics_record_ruleset_update - publish active policy generation.
+ * @generation: policy snapshot generation just published.
+ * @effective_since: time the policy snapshot became active.
  * Returns nothing.
  */
-void policy_metrics_record_ruleset_update(void)
+void policy_metrics_record_ruleset_update(unsigned int generation,
+					  time_t effective_since)
 {
-	atomic_fetch_add_explicit(&ruleset_generation, 1,
-				  memory_order_relaxed);
+	atomic_store_explicit(&ruleset_effective_since,
+			      (long long)effective_since,
+			      memory_order_relaxed);
+	atomic_store_explicit(&ruleset_generation, generation,
+			      memory_order_relaxed);
 }
 
 /*
@@ -81,55 +77,61 @@ static int ftype_is_programmatic(const char *ftype)
 
 /*
  * count_fallthrough_ftype - bucket cached object ftype for reporting
+ * @counters: decision counter block to update.
  * @e: event whose object ftype should be classified if it is already cached.
  * Returns nothing.
  */
-static void count_fallthrough_ftype(event_t *e)
+static void count_fallthrough_ftype(struct decision_policy_counters *counters,
+		event_t *e)
 {
 	object_attr_t *ftype = cached_object_attr(e, FTYPE);
 	const char *name = ftype ? ftype->o : NULL;
 
 	if (!name || name[0] == 0) {
-		atomic_fetch_add_explicit(&fallthrough_unknown_ftype, 1,
-					  memory_order_relaxed);
+		atomic_fetch_add_explicit(
+			&counters->fallthrough_unknown_ftype, 1,
+			memory_order_relaxed);
 		return;
 	}
 
 	if (strcmp(name, "application/x-sharedlib") == 0) {
-		atomic_fetch_add_explicit(&fallthrough_sharedlib, 1,
+		atomic_fetch_add_explicit(&counters->fallthrough_sharedlib, 1,
 					  memory_order_relaxed);
 		return;
 	}
 	if (strstr(name, "executable") ||
 	    strcmp(name, "application/x-bad-elf") == 0) {
-		atomic_fetch_add_explicit(&fallthrough_executable, 1,
+		atomic_fetch_add_explicit(&counters->fallthrough_executable, 1,
 					  memory_order_relaxed);
 		return;
 	}
 	if (ftype_is_programmatic(name)) {
-		atomic_fetch_add_explicit(&fallthrough_programmatic, 1,
-					  memory_order_relaxed);
+		atomic_fetch_add_explicit(
+			&counters->fallthrough_programmatic, 1,
+			memory_order_relaxed);
 		return;
 	}
 
-	atomic_fetch_add_explicit(&fallthrough_other_ftype, 1,
+	atomic_fetch_add_explicit(&counters->fallthrough_other_ftype, 1,
 				  memory_order_relaxed);
 }
 
 /*
  * count_fallthrough_details - record low-cardinality default-allow dimensions
+ * @counters: decision counter block to update.
  * @e: event that reached the no-opinion allow path.
  * Returns nothing.
  */
-static void count_fallthrough_details(event_t *e)
+static void count_fallthrough_details(
+		struct decision_policy_counters *counters, event_t *e)
 {
 	object_attr_t *trust;
 
 	if (e->type & FAN_OPEN_EXEC_PERM)
-		atomic_fetch_add_explicit(&fallthrough_execute, 1,
+		atomic_fetch_add_explicit(&counters->fallthrough_execute, 1,
 					  memory_order_relaxed);
 	else
-		atomic_fetch_add_explicit(&fallthrough_open, 1,
+		atomic_fetch_add_explicit(&counters->fallthrough_open, 1,
 					  memory_order_relaxed);
 
 	/*
@@ -139,36 +141,39 @@ static void count_fallthrough_details(event_t *e)
 	 */
 	trust = cached_object_attr(e, OBJ_TRUST);
 	if (!trust)
-		atomic_fetch_add_explicit(&fallthrough_trust_unknown, 1,
-					  memory_order_relaxed);
+		atomic_fetch_add_explicit(
+			&counters->fallthrough_trust_unknown, 1,
+			memory_order_relaxed);
 	else if (trust->val)
-		atomic_fetch_add_explicit(&fallthrough_trusted, 1,
+		atomic_fetch_add_explicit(&counters->fallthrough_trusted, 1,
 					  memory_order_relaxed);
 	else
-		atomic_fetch_add_explicit(&fallthrough_untrusted, 1,
+		atomic_fetch_add_explicit(&counters->fallthrough_untrusted, 1,
 					  memory_order_relaxed);
 
-	count_fallthrough_ftype(e);
+	count_fallthrough_ftype(counters, e);
 }
 
 /*
  * count_allow_source - record whether an allow came from a rule or fallback
+ * @counters: decision counter block to update.
  * @e: event that was allowed.
  * @source: source reported by process_event_with_source().
  * Returns nothing.
  */
-static void count_allow_source(event_t *e, decision_source_t source)
+static void count_allow_source(struct decision_policy_counters *counters,
+		event_t *e, decision_source_t source)
 {
 	if (source == DECISION_SOURCE_RULE) {
-		atomic_fetch_add_explicit(&allowed_by_rule, 1,
+		atomic_fetch_add_explicit(&counters->allowed_by_rule, 1,
 					  memory_order_relaxed);
 		return;
 	}
 
-	atomic_fetch_add_explicit(&allowed_by_fallthrough, 1,
+	atomic_fetch_add_explicit(&counters->allowed_by_fallthrough, 1,
 				  memory_order_relaxed);
 	if (e)
-		count_fallthrough_details(e);
+		count_fallthrough_details(counters, e);
 }
 
 /*
@@ -181,13 +186,18 @@ static void count_allow_source(event_t *e, decision_source_t source)
 void policy_metrics_record_decision(decision_t decision, event_t *e,
 		decision_source_t source)
 {
+	struct decision_policy_counters *counters =
+		&decision_context_current()->policy_counters;
+
 	if ((decision & DENY) == DENY) {
-		atomic_fetch_add_explicit(&denied, 1, memory_order_relaxed);
+		atomic_fetch_add_explicit(&counters->denied, 1,
+					  memory_order_relaxed);
 		return;
 	}
 
-	atomic_fetch_add_explicit(&allowed, 1, memory_order_relaxed);
-	count_allow_source(e, source);
+	atomic_fetch_add_explicit(&counters->allowed, 1,
+				  memory_order_relaxed);
+	count_allow_source(counters, e, source);
 }
 
 /*
@@ -223,6 +233,83 @@ static unsigned long policy_counter_snapshot(atomic_ulong *counter, int reset)
 	return atomic_load_explicit(counter, memory_order_relaxed);
 }
 
+enum policy_counter_id {
+	POLICY_COUNTER_ALLOWED,
+	POLICY_COUNTER_DENIED,
+};
+
+struct policy_counter_snapshot {
+	enum policy_counter_id id;
+	unsigned long total;
+	int reset;
+};
+
+struct decision_metrics_snapshot {
+	decision_metrics_t *metrics;
+	int reset;
+};
+
+/*
+ * policy_counter_from_context - select one lifetime counter from a context.
+ * @counters: worker-local policy counter block.
+ * @id: counter requested by a public getter.
+ *
+ * Returns the requested atomic counter, or NULL if @id is not valid.
+ */
+static atomic_ulong *policy_counter_from_context(
+		struct decision_policy_counters *counters,
+		enum policy_counter_id id)
+{
+	switch (id) {
+	case POLICY_COUNTER_ALLOWED:
+		return &counters->allowed;
+	case POLICY_COUNTER_DENIED:
+		return &counters->denied;
+	default:
+		return NULL;
+	}
+}
+
+/*
+ * policy_counter_snapshot_context - add one worker counter to an aggregate.
+ * @ctx: worker context being sampled.
+ * @data: struct policy_counter_snapshot aggregate.
+ * Returns nothing.
+ */
+static void policy_counter_snapshot_context(struct decision_context *ctx,
+		void *data)
+{
+	struct policy_counter_snapshot *snapshot = data;
+	atomic_ulong *counter;
+
+	if (ctx == NULL || snapshot == NULL)
+		return;
+
+	counter = policy_counter_from_context(&ctx->policy_counters,
+					      snapshot->id);
+	if (counter)
+		snapshot->total += policy_counter_snapshot(counter,
+							   snapshot->reset);
+}
+
+/*
+ * policy_counter_total_reset - aggregate one policy counter across workers.
+ * @id: counter to copy.
+ * @reset: non-zero resets counters after copying them.
+ * Returns the aggregate counter value.
+ */
+static unsigned long policy_counter_total_reset(enum policy_counter_id id,
+		int reset)
+{
+	struct policy_counter_snapshot snapshot = {
+		.id = id,
+		.reset = reset,
+	};
+
+	decision_context_for_each(policy_counter_snapshot_context, &snapshot);
+	return snapshot.total;
+}
+
 /*
  * getAllowedReset - copy the allowed counter, optionally resetting it.
  * @reset: non-zero resets the counter after copying it.
@@ -230,7 +317,7 @@ static unsigned long policy_counter_snapshot(atomic_ulong *counter, int reset)
  */
 unsigned long getAllowedReset(int reset)
 {
-	return policy_counter_snapshot(&allowed, reset);
+	return policy_counter_total_reset(POLICY_COUNTER_ALLOWED, reset);
 }
 
 /*
@@ -240,7 +327,63 @@ unsigned long getAllowedReset(int reset)
  */
 unsigned long getDeniedReset(int reset)
 {
-	return policy_counter_snapshot(&denied, reset);
+	return policy_counter_total_reset(POLICY_COUNTER_DENIED, reset);
+}
+
+/*
+ * decision_metrics_add_context - add one worker's decision counters.
+ * @ctx: worker context being sampled.
+ * @data: struct decision_metrics_snapshot aggregate.
+ * Returns nothing.
+ */
+static void decision_metrics_add_context(struct decision_context *ctx,
+		void *data)
+{
+	struct decision_metrics_snapshot *snapshot = data;
+	decision_metrics_t *metrics;
+	struct decision_policy_counters *counters;
+
+	if (ctx == NULL || snapshot == NULL || snapshot->metrics == NULL)
+		return;
+
+	metrics = snapshot->metrics;
+	counters = &ctx->policy_counters;
+	metrics->allowed_by_rule +=
+		policy_counter_snapshot(&counters->allowed_by_rule,
+					snapshot->reset);
+	metrics->allowed_by_fallthrough +=
+		policy_counter_snapshot(&counters->allowed_by_fallthrough,
+					snapshot->reset);
+	metrics->fallthrough_open +=
+		policy_counter_snapshot(&counters->fallthrough_open,
+					snapshot->reset);
+	metrics->fallthrough_execute +=
+		policy_counter_snapshot(&counters->fallthrough_execute,
+					snapshot->reset);
+	metrics->fallthrough_trusted +=
+		policy_counter_snapshot(&counters->fallthrough_trusted,
+					snapshot->reset);
+	metrics->fallthrough_untrusted +=
+		policy_counter_snapshot(&counters->fallthrough_untrusted,
+					snapshot->reset);
+	metrics->fallthrough_trust_unknown +=
+		policy_counter_snapshot(&counters->fallthrough_trust_unknown,
+					snapshot->reset);
+	metrics->fallthrough_executable +=
+		policy_counter_snapshot(&counters->fallthrough_executable,
+					snapshot->reset);
+	metrics->fallthrough_programmatic +=
+		policy_counter_snapshot(&counters->fallthrough_programmatic,
+					snapshot->reset);
+	metrics->fallthrough_sharedlib +=
+		policy_counter_snapshot(&counters->fallthrough_sharedlib,
+					snapshot->reset);
+	metrics->fallthrough_unknown_ftype +=
+		policy_counter_snapshot(&counters->fallthrough_unknown_ftype,
+					snapshot->reset);
+	metrics->fallthrough_other_ftype +=
+		policy_counter_snapshot(&counters->fallthrough_other_ftype,
+					snapshot->reset);
 }
 
 /*
@@ -263,34 +406,20 @@ void getDecisionMetrics(decision_metrics_t *metrics)
  */
 void getDecisionMetricsReset(decision_metrics_t *metrics, int reset)
 {
+	struct decision_metrics_snapshot snapshot = {
+		.metrics = metrics,
+		.reset = reset,
+	};
+
 	if (!metrics)
 		return;
 
-	metrics->allowed_by_rule =
-		policy_counter_snapshot(&allowed_by_rule, reset);
-	metrics->allowed_by_fallthrough =
-		policy_counter_snapshot(&allowed_by_fallthrough, reset);
-	metrics->fallthrough_open =
-		policy_counter_snapshot(&fallthrough_open, reset);
-	metrics->fallthrough_execute =
-		policy_counter_snapshot(&fallthrough_execute, reset);
-	metrics->fallthrough_trusted =
-		policy_counter_snapshot(&fallthrough_trusted, reset);
-	metrics->fallthrough_untrusted =
-		policy_counter_snapshot(&fallthrough_untrusted, reset);
-	metrics->fallthrough_trust_unknown =
-		policy_counter_snapshot(&fallthrough_trust_unknown, reset);
-	metrics->fallthrough_executable =
-		policy_counter_snapshot(&fallthrough_executable, reset);
-	metrics->fallthrough_programmatic =
-		policy_counter_snapshot(&fallthrough_programmatic, reset);
-	metrics->fallthrough_sharedlib =
-		policy_counter_snapshot(&fallthrough_sharedlib, reset);
-	metrics->fallthrough_unknown_ftype =
-		policy_counter_snapshot(&fallthrough_unknown_ftype, reset);
-	metrics->fallthrough_other_ftype =
-		policy_counter_snapshot(&fallthrough_other_ftype, reset);
+	memset(metrics, 0, sizeof(*metrics));
+	decision_context_for_each(decision_metrics_add_context, &snapshot);
 	metrics->ruleset_generation =
 		atomic_load_explicit(&ruleset_generation,
 				     memory_order_relaxed);
+	metrics->ruleset_effective_since =
+		(time_t)atomic_load_explicit(&ruleset_effective_since,
+					     memory_order_relaxed);
 }

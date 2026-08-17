@@ -32,6 +32,7 @@
 #include <grp.h>
 #include <ctype.h>
 #include <stdint.h>
+#include <fnmatch.h>
 
 #include "attr-sets.h"
 #include "policy.h"
@@ -70,6 +71,188 @@ static int assign_subject(llist *l, lnode *n, int type,
 			  const char *ptr2, int lineno) __wur;
 static int assign_object(llist *l, lnode *n, int type,
 			 const char *ptr2, int lineno) __wur;
+
+enum rule_token_error {
+	RULE_TOKEN_OK = 0,
+	RULE_TOKEN_UNTERMINATED_QUOTE,
+	RULE_TOKEN_TRAILING_TEXT
+};
+
+/*
+ * next_rule_token - get one space-delimited rule token with quoted values.
+ * @cursor: current mutable position in the rule line, advanced on success.
+ * @error: receives a quoted-value syntax error, if one occurs.
+ *
+ * A double quote begins quoted text only at the start of an attribute value
+ * (immediately after '=' or ','). This preserves literal quotes elsewhere in
+ * existing unquoted values. Quotes are removed in place, and only '\\"' and
+ * '\\\\' are unescaped inside quoted text so fnmatch backslash escapes such as
+ * '\\*' reach glob evaluation unchanged.
+ *
+ * Returns: the next token, or NULL when no token remains or @error is set.
+ */
+static char *next_rule_token(char **cursor, enum rule_token_error *error)
+{
+	char *read, *write, *token;
+	bool quoted = false;
+
+	if (error)
+		*error = RULE_TOKEN_OK;
+	if (!cursor || !*cursor)
+		return NULL;
+
+	read = *cursor;
+	while (*read == ' ')
+		read++;
+	if (*read == '\0') {
+		*cursor = read;
+		return NULL;
+	}
+
+	token = read;
+	write = read;
+	while (*read) {
+		if (quoted) {
+			if (*read == '\\' &&
+			    (read[1] == '"' || read[1] == '\\')) {
+				*write++ = read[1];
+				read += 2;
+				continue;
+			}
+			if (*read == '"') {
+				quoted = false;
+				read++;
+				if (*read && *read != ' ' && *read != ',') {
+					if (error)
+						*error = RULE_TOKEN_TRAILING_TEXT;
+					return NULL;
+				}
+				continue;
+			}
+			*write++ = *read++;
+			continue;
+		}
+
+		if (*read == ' ')
+			break;
+		if (*read == '"' && read > token &&
+		    (read[-1] == '=' || read[-1] == ',')) {
+			quoted = true;
+			read++;
+			continue;
+		}
+		*write++ = *read++;
+	}
+
+	if (quoted) {
+		if (error)
+			*error = RULE_TOKEN_UNTERMINATED_QUOTE;
+		return NULL;
+	}
+
+	while (*read == ' ')
+		read++;
+	*write = '\0';
+	*cursor = read;
+	return token;
+}
+
+/*
+ * report_rule_token_error - emit an actionable rule-value lexer diagnostic.
+ * @error: quoted-value error reported by next_rule_token().
+ * @lineno: source line used for the diagnostic.
+ *
+ * Returns: none.
+ */
+static void report_rule_token_error(enum rule_token_error error, int lineno)
+{
+	if (error == RULE_TOKEN_UNTERMINATED_QUOTE)
+		msg(LOG_ERR, "Unterminated quoted value in line %d", lineno);
+	else if (error == RULE_TOKEN_TRAILING_TEXT)
+		msg(LOG_ERR, "Characters after quoted value in line %d", lineno);
+}
+
+/*
+ * validate_glob_set - validate explicitly marked glob values for an attribute
+ * @type: parsed subject or object attribute type.
+ * @set: parsed attribute value set.
+ * @lineno: rule line number used for diagnostics.
+ * @side: rule side used to make the diagnostic actionable.
+ *
+ * The glob: marker distinguishes pattern matching from the historical exact
+ * meaning of every unmarked value. Only exe and path consume patterns, and
+ * their patterns must describe absolute paths.
+ *
+ * Returns: 0 when the set is valid for the attribute, otherwise 1.
+ */
+static int validate_glob_set(int type, attr_sets_entry_t *set, int lineno,
+			     const char *side)
+{
+	avl_iterator iterator;
+	avl_str_data_t *entry;
+	const char *attribute;
+
+	/* Other attributes use the same union member for scalar values. */
+	if (type != COMM && type != EXE && type != EXE_DIR &&
+	    type != EXE_TYPE && type != PATH && type != ODIR &&
+	    type != DEVICE && type != FTYPE && type != FILE_HASH)
+		return 0;
+	if (!set || !set->has_glob)
+		return 0;
+
+	attribute = type >= SUBJ_START && type <= SUBJ_END ?
+		subj_val_to_name(type, RULE_FMT_COLON) : obj_val_to_name(type);
+	if (type != EXE && type != PATH) {
+		msg(LOG_ERR,
+		    "rules: line:%d: %s %s does not support glob patterns; "
+		    "glob: is valid only with exe and path",
+		    lineno, side, attribute);
+		return 1;
+	}
+
+	for (entry = (avl_str_data_t *)avl_first(&iterator, &set->tree);
+	     entry; entry = (avl_str_data_t *)avl_next(&iterator)) {
+		const char *pattern;
+
+		if (strncmp(entry->str, ATTR_SET_GLOB_PREFIX,
+			    ATTR_SET_GLOB_PREFIX_LEN))
+			continue;
+
+		pattern = entry->str + ATTR_SET_GLOB_PREFIX_LEN;
+		if (pattern[0] != '/') {
+			msg(LOG_ERR,
+			    "rules: line:%d: %s %s glob pattern must be an "
+			    "absolute path",
+			    lineno, side, attribute);
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * warn_deprecated_untrusted_dir - warn about the legacy dir=untrusted macro
+ * @type: parsed subject or object attribute type.
+ * @set: parsed attribute value set.
+ * @lineno: rule line number used for diagnostics.
+ * @side: rule side used to make the warning actionable.
+ *
+ * The untrusted directory macro was superseded by explicit trust attributes,
+ * but it remains accepted for old rules. Warn when a directory attribute uses
+ * it, including through a named set, so administrators have time to migrate
+ * before a future release removes this compatibility path.
+ */
+static void warn_deprecated_untrusted_dir(int type, attr_sets_entry_t *set,
+					  int lineno, const char *side)
+{
+	if ((type == EXE_DIR || type == ODIR) &&
+	    attr_set_check_str(set, "untrusted"))
+		msg(LOG_WARNING,
+		    "rules: line:%d: %s dir=untrusted is deprecated and "
+		    "will be removed in a future release",
+		    lineno, side);
+}
 
 int rules_create(llist *l)
 {
@@ -258,7 +441,7 @@ static char * parse_set_name(char * buf)
 
 	// little validation
 	for (int i = 0 ; name[i] ; i++) {
-		if (!(isalnum(name[i]) || name[i] == '_' )) {
+		if (!(isalnum((unsigned char)name[i]) || name[i] == '_' )) {
 			return NULL;
 		}
 	}
@@ -571,6 +754,9 @@ static int assign_subject(llist *l, lnode *n, int type,
 	} // switch
 
 finalize:
+	if (validate_glob_set(type, n->s[i].set, lineno, "subject"))
+		goto free_and_error;
+	warn_deprecated_untrusted_dir(type, n->s[i].set, lineno, "subject");
 	n->s_count++;
 	free(tmp);
 	sanity_check_node(n, "assign_subject - 2");
@@ -721,6 +907,9 @@ static int assign_object(llist *l, lnode *n, int type,
 
 
  finalize:
+	if (validate_glob_set(type, n->o[i].set, lineno, "object"))
+		goto free_and_error;
+	warn_deprecated_untrusted_dir(type, n->o[i].set, lineno, "object");
 	n->o_count++;
 	free(tmp);
 	sanity_check_node(n, "assign_object - 2");
@@ -733,12 +922,14 @@ static int assign_object(llist *l, lnode *n, int type,
 }
 
 
-static int parse_new_format(llist *l, lnode *n, int lineno)
+static int parse_new_format(llist *l, lnode *n, int lineno,
+			    char **cursor)
 {
 	int state = 0;  // 0 == subj, 1 == obj
 	char *ptr;
+	enum rule_token_error token_error;
 
-	while ((ptr = strtok(NULL, " "))) {
+	while ((ptr = next_rule_token(cursor, &token_error))) {
 		int type;
 		char *ptr2 = strchr(ptr, '=');
 
@@ -746,7 +937,7 @@ static int parse_new_format(llist *l, lnode *n, int lineno)
 			*ptr2 = 0;
 			ptr2++;
 			if (state == 0) {
-				type = subj_name_to_val(ptr, 2);
+				type = subj_name_to_val(ptr, RULE_FMT_COLON);
 				if (type == -1) {
 					msg(LOG_ERR,
 					"Field type (%s) is unknown in line %d",
@@ -784,17 +975,75 @@ static int parse_new_format(llist *l, lnode *n, int lineno)
 			return 5;
 		}
 	}
+	if (token_error != RULE_TOKEN_OK) {
+		report_rule_token_error(token_error, lineno);
+		return 5;
+	}
 	return 0;
 }
 
 /*
- * parse_set_line - parse an attribute set definition
- * @sets: rule-load registry that owns named sets
- * @line: rule file line that starts with a '%' set name
- * @lineno: rule file line number used for diagnostics
+ * append_language_set_values - add MIME types to the %languages set.
+ * @set: existing string-valued %languages set.
+ * @values: mutable comma-separated MIME list.
+ * @lineno: rule file line number used for diagnostics.
+ *
+ * Existing MIME entries are intentionally ignored so independently packaged
+ * policy fragments can name the same language without breaking fagenrules.
+ * Returns 0 on success and 1 on invalid input or allocation failure.
+ */
+static int append_language_set_values(attr_sets_entry_t *set, char *values,
+				      int lineno)
+{
+	char *ptr, *saved;
+	int found = 0;
+
+	if (set->type != STRING) {
+		msg(LOG_ERR, "rules.conf:%d: parse_set_line: "
+			"set languages must have STRING type", lineno);
+		return 1;
+	}
+
+	ptr = strtok_r(values, ",", &saved);
+	while (ptr) {
+		ptr = fapolicyd_strtrim(ptr);
+		if (*ptr) {
+			found = 1;
+			/* ftype sets use exact MIME strings, never path globs. */
+			if (strncmp(ptr, ATTR_SET_GLOB_PREFIX,
+				    ATTR_SET_GLOB_PREFIX_LEN) == 0) {
+				msg(LOG_ERR, "rules.conf:%d: parse_set_line: "
+					"glob values are not valid in %%languages",
+					lineno);
+				return 1;
+			}
+			/* Multiple packages may name the same MIME type. */
+			if (!attr_set_check_str(set, ptr) &&
+			    attr_set_append_str(set, ptr))
+				return 1;
+		}
+		ptr = strtok_r(NULL, ",", &saved);
+	}
+
+	if (!found) {
+		msg(LOG_ERR, "rules.conf:%d: parse_set_line: "
+			"%%languages+= requires at least one MIME type", lineno);
+		return 1;
+	}
+
+	return 0;
+}
+
+/*
+ * parse_set_line - parse an attribute set definition.
+ * @sets: rule-load registry that owns named sets.
+ * @line: rule file line that starts with a '%' set name.
+ * @lineno: rule file line number used for diagnostics.
  *
  * The parser validates the set name, infers whether the values are strings
- * or integers, creates the set, and appends every parsed value. Set lines
+ * or integers, creates the set, and appends every parsed value. The
+ * %languages set additionally accepts += to let package rule fragments add
+ * MIME types without replacing the distribution-owned definition. Set lines
  * define parser state only; they do not become policy rule nodes.
  *
  * Returns: 0 on success, 1 on parse or allocation errors.
@@ -802,6 +1051,8 @@ static int parse_new_format(llist *l, lnode *n, int lineno)
 static int parse_set_line(attr_sets_t *sets, const char *line, int lineno)
 {
 	attr_sets_entry_t *set = NULL;
+	attr_sets_entry_t *existing;
+	bool append = false;
 
 	if (!line)
 		return 1;
@@ -816,6 +1067,9 @@ static int parse_set_line(attr_sets_t *sets, const char *line, int lineno)
 		msg(LOG_ERR, "rules.conf:%d: parse_set_line: "
 			"Cannot parse line, no separator \"=\"", lineno);
 		goto free_and_error;
+	} else if (sep > l && sep[-1] == '+') {
+		append = true;
+		sep[-1] = '\0';
 	} else {
 		*sep = '\0';
 	}
@@ -827,7 +1081,32 @@ static int parse_set_line(attr_sets_t *sets, const char *line, int lineno)
 	        goto free_and_error;
 	}
 
-	if (attr_sets_find(sets, name)) {
+	existing = attr_sets_find(sets, name);
+	if (append) {
+		/*
+		 * Keep mutable-set semantics confined to the policy's language
+		 * macro. General set appends could silently alter unrelated rules.
+		 */
+		if (strcmp(name, "languages") != 0) {
+			msg(LOG_ERR, "rules.conf:%d: parse_set_line: "
+				"set append is only supported for %%languages", lineno);
+			goto free_and_error;
+		}
+		if (!existing) {
+			msg(LOG_ERR, "rules.conf:%d: parse_set_line: "
+				"set languages must be defined before it can be extended",
+				lineno);
+			goto free_and_error;
+		}
+		if (append_language_set_values(existing,
+				fapolicyd_strtrim(sep + 1), lineno))
+			goto free_and_error;
+
+		free(l);
+		return 0;
+	}
+
+	if (existing) {
 		msg(LOG_ERR, "rules.conf:%d: parse_set_line: "
 			"set %s was already defined!", lineno, name);
 		goto free_and_error;
@@ -955,14 +1234,20 @@ static enum rule_parse_result nv_split(llist *l, char *buf, lnode *n,
 				       int lineno)
 {
 	char *ptr, *ptr2;
+	char *cursor = buf;
 	rformat_t format = RULE_FMT_ORIG;
 	attr_sets_t *sets = l->sets;
+	enum rule_token_error token_error;
 
 	if (strchr(buf, ':'))
 		format = RULE_FMT_COLON;
 	n->format = format;
 
-	ptr = strtok(buf, " ");
+	ptr = next_rule_token(&cursor, &token_error);
+	if (token_error != RULE_TOKEN_OK) {
+		report_rule_token_error(token_error, lineno);
+		return RULE_PARSE_ERROR;
+	}
 	if (ptr == NULL)
 		return RULE_PARSE_SKIP;
 	if (ptr[0] == '#')
@@ -984,7 +1269,7 @@ static enum rule_parse_result nv_split(llist *l, char *buf, lnode *n,
 	// Default access permission is open
 	n->a = OPEN_ACC;
 
-	while ((ptr = strtok(NULL, " "))) {
+	while ((ptr = next_rule_token(&cursor, &token_error))) {
 		int type;
 
 		ptr2 = strchr(ptr, '=');
@@ -1004,7 +1289,7 @@ static enum rule_parse_result nv_split(llist *l, char *buf, lnode *n,
 						return RULE_PARSE_ERROR;
 					}
 				} else {
-					type = subj_name_to_val(ptr, 2);
+					type = subj_name_to_val(ptr, RULE_FMT_COLON);
 					if (type == -1) {
 						msg(LOG_ERR,
 					"Field type (%s) is unknown in line %d",
@@ -1015,7 +1300,7 @@ static enum rule_parse_result nv_split(llist *l, char *buf, lnode *n,
 							   lineno))
 						return RULE_PARSE_ERROR;
 				}
-				if (parse_new_format(l, n, lineno))
+				if (parse_new_format(l, n, lineno, &cursor))
 					return RULE_PARSE_ERROR;
 				goto finish_up;
 			}
@@ -1051,6 +1336,10 @@ static enum rule_parse_result nv_split(llist *l, char *buf, lnode *n,
 				ptr, lineno);
 			return RULE_PARSE_ERROR;
 		}
+	}
+	if (token_error != RULE_TOKEN_OK) {
+		report_rule_token_error(token_error, lineno);
+		return RULE_PARSE_ERROR;
 	}
 
 finish_up:
@@ -1119,6 +1408,7 @@ int rules_append(llist *l, char *buf, unsigned int lineno)
 	// make newnode current
 	l->cur = newnode;
 	newnode->num = l->cnt;
+	newnode->lineno = lineno;
 	l->cnt++;
 	sanity_check_list(l, "rules_append - 2");
 
@@ -1149,6 +1439,41 @@ static int check_dirs(unsigned int i, const char *path)
 		if (strncmp(path, dirs[i].name, dirs[i].value) == 0)
 			return 1;
 	}
+	return 0;
+}
+
+/*
+ * path_set_match - match one concrete path against a rule string set
+ * @set: string set assigned to an exe or path rule attribute.
+ * @path: concrete executable or object path from the event.
+ *
+ * Unmarked entries always use exact lookup, including literal filenames that
+ * contain glob metacharacters. Only entries beginning with glob: use fnmatch.
+ * Patterns are pathname-component scoped, case-sensitive, and require leading
+ * periods to be explicit. The event path is never changed, so trust lookup and
+ * logging continue to use the concrete path.
+ *
+ * Returns: 1 when an exact value or glob matches, otherwise 0.
+ */
+static int path_set_match(attr_sets_entry_t *set, const char *path)
+{
+	avl_iterator iterator;
+	avl_str_data_t *entry;
+
+	if (!set || set->type != STRING || !set->has_glob || !path)
+		return attr_set_check_str(set, path);
+	if (attr_set_check_str(set, path))
+		return 1;
+
+	for (entry = (avl_str_data_t *)avl_first(&iterator, &set->tree);
+	     entry; entry = (avl_str_data_t *)avl_next(&iterator)) {
+		if (strncmp(entry->str, ATTR_SET_GLOB_PREFIX,
+			    ATTR_SET_GLOB_PREFIX_LEN) == 0 &&
+		    fnmatch(entry->str + ATTR_SET_GLOB_PREFIX_LEN, path,
+			    FNM_PATHNAME | FNM_PERIOD) == 0)
+			return 1;
+	}
+
 	return 0;
 }
 
@@ -1430,7 +1755,7 @@ static int check_subject(lnode *r, event_t *e)
 			    !is_subj_trusted(e))
 				break;
 
-			if (!attr_set_check_str(r->s[cnt].set, subj->str))
+			if (!path_set_match(r->s[cnt].set, subj->str))
 				return 0;
 
 			break;
@@ -1497,10 +1822,36 @@ static int check_subject(lnode *r, event_t *e)
 	return 1;
 }
 
+/*
+ * legacy_untrusted_subject_path_blocked - preserve untrusted path exception
+ * @r: rule being evaluated.
+ * @idx: object attribute index currently being evaluated.
+ * @e: event containing already-owned decision attributes.
+ *
+ * Historical exe=untrusted and dir=untrusted subject rules also filtered a
+ * path object at the same rule-field index: trusted objects did not match the
+ * legacy untrusted exception. The positional cross-reference is obsolete, but
+ * remains here for compatibility until dir=untrusted support is removed.
+ *
+ * Returns: 1 when the legacy compatibility rule blocks this object match,
+ * otherwise 0.
+ */
+static int legacy_untrusted_subject_path_blocked(lnode *r, unsigned int idx,
+						 event_t *e)
+{
+	if (idx >= r->s_count)
+		return 0;
+	if (r->s[idx].type != EXE && r->s[idx].type != EXE_DIR)
+		return 0;
+	if (!attr_set_check_str(r->s[idx].set, "untrusted"))
+		return 0;
 
-// Returns 0 if no match, 1 if a match
+	return is_obj_trusted(e);
+}
+
+// Returns 0 if no match, 1 if a match, -1 on error
 __attribute__((hot))
-static decision_t check_object(lnode *r, event_t *e)
+static int check_object(lnode *r, event_t *e)
 {
 	unsigned int cnt = 0;
 
@@ -1540,18 +1891,6 @@ static decision_t check_object(lnode *r, event_t *e)
 
 		// fall through
 
-		case PATH:
-		  // skip if fall through
-		  if (type == PATH) {
-			if (r->s[cnt].type == EXE || r->s[cnt].type == EXE_DIR)
-				if (attr_set_check_str(r->s[cnt].set,
-						       "untrusted"))
-					if (is_obj_trusted(e))
-						return 0;
-		}
-
-		// fall through
-
 		case DEVICE:
 		case FILE_HASH: {
 
@@ -1563,6 +1902,21 @@ static decision_t check_object(lnode *r, event_t *e)
 			}
 
 			if (!attr_set_check_str(r->o[cnt].set, obj->o))
+				return 0;
+
+			break;
+		} // case
+
+
+		case PATH: {
+			if (legacy_untrusted_subject_path_blocked(r, cnt, e))
+				return 0;
+
+			if (!obj->o)
+				break;
+
+			// Globbing changes rule selection only, never object identity.
+			if (!path_set_match(r->o[cnt].set, obj->o))
 				return 0;
 
 			break;

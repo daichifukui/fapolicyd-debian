@@ -1,6 +1,6 @@
 /*
  * event.h - Header file for event.c
- * Copyright (c) 2016,2018-19,2023 Red Hat Inc.
+ * Copyright (c) 2016,2018-20,2022-23,2025-26 Red Hat Inc.
  * All Rights Reserved.
  *
  * This software may be freely redistributed and/or modified under the
@@ -45,6 +45,8 @@ typedef struct ev {
 
 int init_event_system(const conf_t *config);
 void destroy_event_system(void);
+unsigned long request_object_cache_flush(void);
+unsigned long object_cache_flush_generation_snapshot(void);
 int new_event(const struct fanotify_event_metadata *m, event_t *e);
 unsigned int event_subject_slot(pid_t pid);
 int event_subject_slot_is_blocked(unsigned int slot, pid_t pid);

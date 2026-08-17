@@ -1,5 +1,5 @@
 # Makefile.am --
-# Copyright 2016,2018 Red Hat Inc., Durham, North Carolina.
+# Copyright 2016,2018-21,2023,2026 Red Hat Inc.
 # All Rights Reserved.
 #
 # This program is free software; you can redistribute it and/or modify
@@ -20,7 +20,12 @@
 #   Steve Grubb <sgrubb@redhat.com>
 #
 
-EXTRA_DIST = $(man_MANS)
+EXTRA_DIST = $(man_MANS) fapolicyd-perf-test.8 check-manpages.sh \
+	systemd-watchdog.md
+
+TEST_EXTENSIONS = .sh
+SH_LOG_COMPILER = $(SHELL)
+TESTS = check-manpages.sh
 
 man_MANS = \
 	fapolicyd.8 \

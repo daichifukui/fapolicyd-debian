@@ -25,7 +25,9 @@
 #ifndef POLICY_HEADER
 #define POLICY_HEADER
 
+#include <stdatomic.h>
 #include <stdio.h>
+#include <time.h>
 #include <sys/fanotify.h>
 #include "decision-event.h"
 #include "event.h"
@@ -79,17 +81,21 @@ typedef struct {
 	unsigned long fallthrough_unknown_ftype;
 	unsigned long fallthrough_other_ftype;
 	unsigned int ruleset_generation;
+	time_t ruleset_effective_since;
 } decision_metrics_t;
 
 int dec_name_to_val(const char *name);
 int load_rules(const conf_t *config);
 int load_rules_from_stream(const conf_t *config, FILE *f);
+int validate_rules_from_stream(FILE *f);
 int load_rule_file(void);
 int do_reload_rules(const conf_t *config);
 void set_reload_rules(void);
 decision_t process_event(event_t *e);
 decision_t process_event_with_source(event_t *e, decision_source_t *source,
 		struct decision_timing_span *response_timing);
+int reply_event_init(int fd);
+void reply_event_close_group(atomic_int *group_fd);
 void reply_event(int fd, const struct fanotify_event_metadata *metadata,
 		unsigned reply, event_t *e);
 void make_policy_decision(decision_event_t *decision_event, int fd,
@@ -107,5 +113,6 @@ void policy_no_audit(void);
 void destroy_rules(void);
 unsigned int policy_get_rules_proc_status_mask(void);
 unsigned int policy_get_syslog_proc_status_mask(void);
+unsigned int policy_get_proc_status_mask(void);
 
 #endif

@@ -16,7 +16,34 @@ This option gives fapolicyd a scheduler boost. The number can be from 0 to 20. T
 
 .TP
 .B q_size
-This option is used to control how big of an internal queue that fapolicyd will use. If requests come in faster than fapolicyd can answer, the queue holds the pending requests. If the do_stat_report is enabled, when fapolicyd shutsdown it will provide some statistics which includes maximum queue depth used. This information can be used to help tune performance. The default value is 800. Also note, this value means that fapolicyd gets a file descriptor for that entry. There is an rlimit cap controlled by systemd's LimitNOFILE setting for the service. You may also need to adjust it if the q_size exceeds it's value.
+This option is used to control how big of an internal queue that fapolicyd will use. If requests come in faster than fapolicyd can answer, the queue holds the pending requests. If the do_stat_report is enabled, when fapolicyd shutsdown it will provide some statistics which includes maximum queue depth used. This information can be used to help tune performance. The default value is 800. Also note, this value means that fapolicyd gets a file descriptor for that entry. There is an rlimit cap controlled by systemd's LimitNOFILE setting for the service. You may also need to adjust it if the q_size exceeds its value.
+
+When
+.B decision_threads
+is greater than 1, this value is applied to each decision worker. The total
+userspace queue capacity and approximate fanotify permission file descriptor
+budget are therefore
+.B decision_threads
+multiplied by
+.BR q_size ,
+plus the daemon's other descriptors.
+
+.TP
+.B decision_threads
+This option controls how many decision worker threads fapolicyd is configured
+to use. The default value is 1. The value must be at least 1, no larger than
+the number of online CPU cores, and no larger than the daemon's supported
+maximum. Startup validation also checks that the configured worker count fits
+the LMDB reader-slot reservation, estimated fixed worker memory budget, and
+file descriptor budget implied by
+.BR q_size .
+Each decision worker owns its own event queue, subject cache, object cache,
+and subject-slot defer array. Increasing this value can reduce queueing when
+decision processing is CPU-bound, but it also increases the fixed memory and
+file descriptor footprint of those per-worker resources. The trust database
+map is shared, but each worker still needs an LMDB reader slot.
+This setting is applied when the daemon starts; restart fapolicyd after
+changing it.
 
 .TP
 .B uid
@@ -36,15 +63,39 @@ This option controls whether (1) or not (0) fapolicyd should add subject and obj
 
 .TP
 .B db_max_size
-This option controls how many megabytes to allow the trust database to grow to. If you have lots of packages installed, then you want to make it bigger. The default value is 100 megabytes. The special value "auto" tells the daemon to size the trust database based on current utilization whenever it starts or rebuilds the database. Auto sizing targets roughly 75% usage, grows when use exceeds 85% or shrinks when it falls under 65%, and increases the size by 25% and retries if a rebuild runs out of space mid-flight.
+This option controls how many megabytes to allow the trust database to grow to.
+If you have lots of packages installed, then you want to make it bigger. The
+default value is "auto", which tells the daemon to size the trust database
+based on current utilization whenever it starts or rebuilds the database. Auto
+sizing starts from a 100 megabyte baseline, targets roughly 75% active database
+usage, keeps lower-utilization reload headroom for the current trust database
+generation and the candidate generation being built, grows when needed, and
+shrinks conservatively when utilization is low.
+
+Manual numeric values are never changed by the daemon. If a manual value is too
+small for a safe reload, fapolicyd logs a warning with the current size and a
+recommended minimum. Set \fBdb_max_size\fP to at least that recommendation, or
+use \fBdb_max_size = auto\fP so the daemon can resize the LMDB map as package
+sets change.
 
 .TP
 .B subj_cache_size
 This option controls how many entries the subject cache holds. You want the size to be big enough that you are not getting too many evictions compared to hits. But you don't want to waste memory. Whenever there is an eviction, fapolicyd has to regenerate information about the subject and this slows performance. There are only 64k processes allowed at any time, so this would be the upper limit. The default value is 4099.
+With multiple
+.B decision_threads ,
+this value is per worker. Leaving it unchanged increases total subject cache
+capacity and memory. Reducing it to keep the memory footprint stable can
+increase subject collisions, early subject cache evictions, and subject defer
+fallbacks.
 
 .TP
 .B obj_cache_size
 This option controls how many entries the object cache holds. You want the size to be big enough that you are not getting too many evictions compared to hits. But you don't want to waste memory. Whenever there is an eviction, fapolicyd has to regenerate information about the object and this slows performance. The default value is 8191.
+With multiple
+.B decision_threads ,
+this value is per worker. Leaving it unchanged increases total object cache
+capacity and memory. Reducing it to keep the memory footprint stable can
+increase object cache misses, collisions, and evictions.
 
 .TP
 .B watch_fs
@@ -103,7 +154,17 @@ Example:
 
 .TP
 .B rpm_sha256_only
-When this option is set to 1, it will force the daemon to work only with SHA256 and larger hashes. This is useful on the systems where the integrity is set to SHA256 or IMA and some rpms were originally built with e.g. SHA1. The daemon will ignore these SHA1 entries. If set to 0 the daemon stores SHA1/MD5 in trustdb as well. This is compatible with older behavior which works with the integrity set to NONE and SIZE. The NONE or SIZE integrity setting considers the files installed via rpm as trusted and it does not care about their hashes at all. On the other hand the integrity set to SHA256 or IMA will never consider a file with SHA1 in trustdb as trusted. The default value is 0.
+When this option is set to 1, it will force RPM trust entries to use SHA256
+or larger hashes. This is useful on systems where the integrity is set to
+SHA256 or IMA and some rpms were originally built with e.g. SHA1. The daemon
+will ignore these SHA1 entries when the RPM backend imports trust data. Hash
+integrity lookups also reject SHA1/MD5 records that are already present in the
+active trust database, so stale weak RPM entries do not remain trusted after a
+configuration reload enables this option. If set to 0 the daemon stores and
+uses SHA1/MD5 from RPM trust data as well. This is compatible with older
+behavior which works with the integrity set to NONE and SIZE. The NONE or SIZE
+integrity setting considers the files installed via rpm as trusted and it does
+not care about their hashes at all. The default value is 0.
 
 .TP
 .B allow_filesystem_mark
@@ -134,6 +195,104 @@ stopped, the daemon writes \fI/run/fapolicyd/fapolicyd.timing\fP. Normal state
 reports include only timing control state, not the timing histograms. See
 \fBfapolicyd.timing\fP(5) for the timing report fields.
 
+.SH "DECISION WORKER RESOURCE TUNING"
+Do not treat
+.B decision_threads
+as only a CPU setting. A higher value creates more decision workers, and each
+worker preallocates its own queue, subject cache, object cache, and
+subject-slot defer array. The subject defer array is sized from
+.B subj_cache_size
+with a fixed minimum, so increasing workers also increases total defer
+capacity and memory.
+.PP
+Increase
+.B decision_threads
+when metrics show that decision work is backing up, such as high queue wait,
+high
+.B "Inter-thread max queue depth"
+relative to
+.BR q_size ,
+or non-zero
+.BR "Inter-thread queue full count" .
+After changing it, compare
+.BR fapolicyd-cli (8)
+status or metrics reports before and after the restart. Watch queue depth,
+queue full count, subject and object cache collisions and evictions, subject
+defer fallbacks, and the reported glibc heap usage.
+.PP
+On systems with enough memory, keep
+.BR q_size ,
+.BR subj_cache_size ,
+and
+.B obj_cache_size
+unchanged when adding workers so total queue and cache capacity grows with the
+available decision parallelism. On memory-constrained systems, reduce those
+per-worker values only after estimating the total footprint. Reducing cache
+sizes can keep memory more stable, but it may increase cache misses,
+collisions, evictions, and subject defer fallbacks. Any sustained non-zero
+subject defer fallback count means the subject cache and derived defer array
+are too small for the workload.
+
+.SH "RELOAD BEHAVIOR"
+On
+.BR SIGHUP ,
+fapolicyd parses
+.IR fapolicyd.conf ,
+publishes a new immutable decision configuration generation, reloads the
+filter configuration, and asks the normal rule and trust database owners to
+reload their state. A decision that has already started keeps using the
+decision configuration generation it pinned at the beginning of the decision.
+New decisions use the most recently published generation.
+.PP
+The following
+.IR fapolicyd.conf
+settings are live after a successful reload:
+.RS
+.IP \[bu] 2
+\fBpermissive\fP, \fBintegrity\fP, and the lookup-side
+\fBrpm_sha256_only\fP digest floor are decision-used fields and are published
+together as one immutable generation.
+.IP \[bu]
+\fBnice_val\fP, \fBdo_stat_report\fP, \fBdetailed_report\fP,
+\fBreset_strategy\fP, and \fBtiming_collection\fP are applied directly by the
+reload path.
+.IP \[bu]
+\fBsyslog_format\fP is used by the next successfully published ruleset.
+.IP \[bu]
+\fBtrust\fP and the \fBrpm_sha256_only\fP RPM ingestion filter are used by the
+next trust database reload.
+.RE
+.PP
+The
+.IR fapolicyd-filter.conf
+file is also reloaded on
+.BR SIGHUP
+before the trust database reload is requested. The filter is consulted when
+trust source entries are imported or rebuilt; it is not consulted directly by
+normal access decisions.
+.PP
+The following settings require a daemon restart because they are consumed when
+long-lived runtime objects are created:
+.RS
+.IP \[bu] 2
+\fBq_size\fP, \fBdecision_threads\fP, \fBsubj_cache_size\fP, and
+\fBobj_cache_size\fP size the per-worker event queues, worker count,
+caches, and subject defer arrays.
+.IP \[bu]
+\fBuid\fP and \fBgid\fP control the daemon identity selected during startup.
+.IP \[bu]
+\fBwatch_fs\fP, \fBignore_mounts\fP, and \fBallow_filesystem_mark\fP determine
+the fanotify mark set installed during startup.
+.IP \[bu]
+\fBdb_max_size\fP and the special \fBauto\fP database sizing mode determine
+the LMDB map size policy used when the trust database is opened or rebuilt.
+Changing this setting in the file does not replace the active database sizing
+policy until restart.
+.IP \[bu]
+\fBreport_interval\fP starts the interval report timer used by the decision
+thread.
+.RE
+
 .SS SECURITY CONSIDERATIONS FOR ignore_mounts
 Ignoring a mount removes fanotify visibility for that tree. fapolicyd will
 .B not
@@ -154,11 +313,13 @@ Ensure each mount is truly \fIdata\-only\fR and is mounted with \fBnoexec\fR.
 .IP \[bu]
 Run the advisory check:
 .nf
-\f[C]
-fapolicyd-cli --check-ignore_mounts[=MOUNT]
-\f[R]
+.B fapolicyd-cli \-\-check-ignore_mounts[=MOUNT]
 .fi
-to verify the mount exists, confirm \fBnoexec\fR, and scan for files matching the \fB%languages\fR macro. The command reports findings and returns a non\-zero status when potentially executable content is detected.
+to verify the mount exists, confirm \fBnoexec\fR, and scan for executable
+regular files, ELF/shared objects, archives/JARs/ZIPs, bytecode caches,
+plugin/runtime directories, and files matching the \fB%languages\fR macro.
+The command reports category counts and returns a non\-zero status when
+potentially executable content is detected.
 .IP \[bu]
 Reevaluate after workload changes; caches and logging trees evolve over time.
 .RE

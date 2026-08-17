@@ -1,6 +1,6 @@
 /*
  * fapolicy-rpm-loader.c - loader tool for fapolicyd
- * Copyright (c) 2025-2025 Red Hat Inc.
+ * Copyright (c) 2025-26 Red Hat Inc.
  * All Rights Reserved.
  *
  * This software may be freely redistributed and/or modified under the
@@ -64,8 +64,10 @@ int sock_fd = 3; // same number dup2’ed by parent
 
 int main(int argc, char * const argv[])
 {
-
-	set_message_mode(MSG_STDERR, DBG_YES);
+	/* The daemon ignores SIGCHLD only for its direct package loaders. */
+	signal(SIGCHLD, SIG_DFL);
+	set_message_mode(MSG_SYSLOG, DBG_NO);
+	openlog("fapolicyd-rpm-loader", LOG_PID, LOG_DAEMON);
 
 	if (load_daemon_config(&config)) {
 		free_daemon_config(&config);
@@ -99,6 +101,13 @@ int main(int argc, char * const argv[])
 		    strerror(errno));
 	lseek(memfd, 0, SEEK_SET);            /* rewind – not strictly needed */
 
+	/*
+	 * Sending the sealed memfd commits success to the daemon. Finish all
+	 * package cleanup first so the daemon never needs to wait for our exit.
+	 */
+	do_rpm_destroy_backend();
+	free_daemon_config(&config);
+
 	// send the FD
 	struct msghdr  _msg = {0};
 	struct iovec   iov = { .iov_base = (char[1]){0}, .iov_len = 1 };
@@ -117,15 +126,13 @@ int main(int argc, char * const argv[])
 	memcpy(CMSG_DATA(c), &memfd, sizeof(int));
 
 	if (sendmsg(sock_fd, &_msg, 0) < 0) {
-		msg(LOG_ERR, "sendmsg failed");
+		char err_buff[256];
+		msg(LOG_ERR, "sendmsg failed (%s)",
+		    strerror_r(errno, err_buff, sizeof(err_buff)));
 		exit(1);
 	}
 
 	close(sock_fd);       // closes the channel; parent gets EOF
 	close(memfd);         // parent has its own refcount
-
-	do_rpm_destroy_backend();
-
-	free_daemon_config(&config);
 	return 0;
 }

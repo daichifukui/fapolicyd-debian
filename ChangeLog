@@ -1,3 +1,30 @@
+2.0
+- Add decision_threads configuration to fapolicyd.conf
+- Allow multiple decision threads
+- Adjust reports to include aggregate and per decision worker numbers
+- Convert fapolicyd service type to watchdog based
+- Make fagenrules follow the generational update pattern
+- Fix Debian backend to work again
+- Add filter support for Debian backend
+- Add support for globbing in rules using explicit glob demarcation
+- Fix logging to syslog/journald to not deadlock on log rotation
+- Allow rules to express file/dir names with spaces using double quotes
+- Allow packages to append MIME types to the %languages policy set
+- fapolicyd-cli now has --ftype-ext emits NUL-delimited path and MIME pairs
+- Move the pid file into /run/fapolicyd and restrict it to the daemon
+- Improve privilege error messages in fapolicyd-cli
+
+1.6
+- Many internal changes
+- Preserve the active trust database when reloads fail
+- Mark dir=untrusted as deprecated in rules
+- Improve status, metrics, and timing report details and formatting
+- Improve fapolicyd-cli --check-rules diagnostics with source line locations
+- Add fapolicyd-cli --compact-trustdb to rebuild and compact the trust database
+- Expand fapolicyd-cli --check-ignore_mounts risk reporting
+- Change the default value of db_max_size to auto
+- Prompt before replacing existing decision timing reports
+
 1.5
 - Increase the line length of config files (Renaud Métrich)
 - Add fapolicyd-cli --check-rules to validate rules

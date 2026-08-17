@@ -31,11 +31,13 @@
 #include "mounts.h"
 
 int init_fanotify(const conf_t *config, mlist *m);
+void fanotify_close_for_shutdown(void);
+void fanotify_close_on_fatal_signal(void);
 void fanotify_update(mlist *m);
-void unmark_fanotify(mlist *m);
-void shutdown_fanotify(mlist *m);
+void shutdown_fanotify(void);
 void fanotify_queue_report(FILE *f);
 void fanotify_queue_report_reset(FILE *f, int reset);
+void fanotify_queue_health_report(FILE *f);
 void fanotify_defer_config_report(FILE *f);
 void fanotify_defer_fallback_report(FILE *f);
 void fanotify_defer_age_report(FILE *f);
@@ -44,6 +46,11 @@ void fanotify_metrics_report_reset(FILE *f, int reset);
 void handle_events(void);
 int handle_kernel_event(const struct fanotify_event_metadata *metadata);
 unsigned long getKernelQueueOverflow(void);
+unsigned int fanotify_active_worker_count(void);
 void nudge_queue(void);
+
+#ifdef TEST_SUBJECT_DEFER
+void test_notify_set_fanotify_fd(int test_fd);
+#endif
 
 #endif

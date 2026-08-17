@@ -1,6 +1,6 @@
 /*
  * policy.c - functions that encapsulate the notion of a policy
- * Copyright (c) 2016,2019-25 Red Hat Inc.
+ * Copyright (c) 2016-26 Red Hat Inc.
  * All Rights Reserved.
  *
  * This software may be freely redistributed and/or modified under the
@@ -33,10 +33,12 @@
 #include <string.h>
 #include <limits.h>
 #include <stdlib.h>
-#include <stdbool.h>
-#include <stdatomic.h>
+#include <pthread.h>
+#include <time.h>
 
 #include "database.h"
+#include "decision-config.h"
+#include "decision-context.h"
 #include "decision-timing.h"
 #include "escape.h"
 #include "failure-action.h"
@@ -56,6 +58,8 @@
 					// decision, permission, obj & subj
 #define NGID_LIMIT		32	// Limit buffer size allocated for
 					// subject to not waste memory
+#define WB_SIZE 512
+#define VALIDATION_SYSLOG_FORMAT "rule,dec,perm,auid,pid,exe,:,path,ftype"
 
 /*
  * policy_snapshot - coherent policy generation used for decisions
@@ -65,30 +69,39 @@
  * rule-file identity so all parser side effects publish as one unit.
  */
 struct policy_snapshot {
+	atomic_uint refs;
 	llist rules;
 	nvlist_t fields[MAX_SYSLOG_FIELDS];
 	unsigned int num_fields;
 	unsigned int rules_proc_status_mask;
 	unsigned int syslog_proc_status_mask;
 	unsigned int rule_count;
+	unsigned int generation;
+	time_t effective_since;
 	char *rule_file_identity;
+};
+
+struct policy_log_record {
+	const struct policy_snapshot *policy;
+	unsigned int rule_num;
+	decision_t results;
+	char message[WB_SIZE];
+	int priority;
+	bool enabled;
 };
 
 /*
  * active_policy - currently published policy generation
  *
- * Evaluation and reload both run under the rule lock, so pointer replacement
- * and old-snapshot destruction are serialized with policy readers.
+ * policy_snapshot_lock serializes active pointer replacement with readers
+ * taking a reference. Evaluation uses a pinned snapshot reference so reload can
+ * publish a new policy without waiting for old decisions to finish.
  */
-static struct policy_snapshot *active_policy;
-/*
- * active_*_proc_status_mask - atomic copies of active snapshot masks
- *
- * Event construction reads these without taking the rule lock so proc-status
- * collection can request fields required by the active rules and log format.
- */
-static atomic_uint active_rules_proc_status_mask;
-static atomic_uint active_syslog_proc_status_mask;
+static _Atomic(struct policy_snapshot *) active_policy;
+static pthread_mutex_t policy_snapshot_lock = PTHREAD_MUTEX_INITIALIZER;
+static atomic_uint next_policy_generation;
+static __thread struct policy_snapshot *pinned_policy_snapshot;
+static __thread int policy_snapshot_is_pinned;
 
 extern atomic_bool stop;
 atomic_bool reload_rules = false;
@@ -108,8 +121,6 @@ static const nv_t table[] = {
 };
 
 extern unsigned int debug_mode;
-extern conf_t config;
-
 #define MAX_DECISIONS (sizeof(table)/sizeof(table[0]))
 
 // These are the constants for things not subj or obj
@@ -125,9 +136,6 @@ struct fan_audit_response
 	struct fanotify_response_info_audit_rule a;
 };
 #endif
-
-#define WB_SIZE 512
-static char *working_buffer = NULL;
 
 // This function returns 1 on success and 0 on failure
 static int parsing_obj;
@@ -155,11 +163,11 @@ static void free_syslog_fields(struct policy_snapshot *policy)
 }
 
 /*
- * policy_snapshot_destroy - release one policy snapshot
- * @policy: snapshot to destroy, or NULL.
+ * policy_snapshot_free - release one unreferenced policy snapshot
+ * @policy: snapshot to free, or NULL.
  * Returns nothing.
  */
-static void policy_snapshot_destroy(struct policy_snapshot *policy)
+static void policy_snapshot_free(struct policy_snapshot *policy)
 {
 	if (!policy)
 		return;
@@ -168,6 +176,129 @@ static void policy_snapshot_destroy(struct policy_snapshot *policy)
 	free_syslog_fields(policy);
 	free(policy->rule_file_identity);
 	free(policy);
+}
+
+/*
+ * policy_snapshot_get - take a read reference on a policy snapshot
+ * @policy: snapshot to reference, or NULL.
+ * Returns nothing.
+ */
+static void policy_snapshot_get(struct policy_snapshot *policy)
+{
+	if (policy)
+		atomic_fetch_add_explicit(&policy->refs, 1,
+					  memory_order_relaxed);
+}
+
+/*
+ * policy_snapshot_put - release a policy snapshot read reference
+ * @policy: snapshot reference to release, or NULL.
+ * Returns nothing.
+ */
+static void policy_snapshot_put(struct policy_snapshot *policy)
+{
+	if (!policy)
+		return;
+
+	if (atomic_fetch_sub_explicit(&policy->refs, 1,
+				      memory_order_acq_rel) == 1)
+		policy_snapshot_free(policy);
+}
+
+/*
+ * policy_snapshot_pin_active - pin the current active policy
+ * @void: no arguments are required.
+ *
+ * The lock keeps a publisher from dropping the active reference between the
+ * pointer load and the reader's reference increment.
+ *
+ * Returns the pinned policy snapshot, or NULL if no policy is active.
+ */
+static struct policy_snapshot *policy_snapshot_pin_active(void)
+{
+	struct policy_snapshot *policy;
+
+	pthread_mutex_lock(&policy_snapshot_lock);
+	/*
+	 * The active pointer owns one reference. Readers must increment that
+	 * count while publication is blocked, otherwise a reload could exchange
+	 * the pointer and drop the last reference before this reader is pinned.
+	 */
+	policy = atomic_load_explicit(&active_policy, memory_order_acquire);
+	policy_snapshot_get(policy);
+	pthread_mutex_unlock(&policy_snapshot_lock);
+	return policy;
+}
+
+/*
+ * policy_snapshot_begin_read - get the policy for this read path
+ * @release: set to nonzero when the caller must release @policy.
+ *
+ * Permission-event threads pin one policy through event construction and rule
+ * evaluation. Other callers take a short-lived reference here.
+ *
+ * Returns the snapshot to use, or NULL if no policy is active.
+ */
+static struct policy_snapshot *policy_snapshot_begin_read(int *release)
+{
+	if (release)
+		*release = 0;
+	/*
+	 * A permission event pins one policy at make_policy_decision() entry.
+	 * Reuse it so /proc status collection, rule evaluation, and log
+	 * formatting cannot accidentally observe different reload generations.
+	 */
+	if (policy_snapshot_is_pinned)
+		return pinned_policy_snapshot;
+
+	if (release)
+		*release = 1;
+	return policy_snapshot_pin_active();
+}
+
+/*
+ * policy_snapshot_end_read - release a read snapshot when needed
+ * @policy: snapshot returned by policy_snapshot_begin_read().
+ * @release: nonzero when @policy has a private read reference.
+ * Returns nothing.
+ */
+static void policy_snapshot_end_read(struct policy_snapshot *policy,
+				     int release)
+{
+	if (release)
+		policy_snapshot_put(policy);
+}
+
+/*
+ * policy_snapshot_pin_current - pin active policy for this thread
+ * @void: no arguments are required.
+ *
+ * Event construction and rule evaluation must use one generation so proc-status
+ * collection, rules, attr sets, and syslog fields match.
+ *
+ * Returns the pinned policy snapshot, or NULL if no policy is active.
+ */
+static struct policy_snapshot *policy_snapshot_pin_current(void)
+{
+	struct policy_snapshot *policy = policy_snapshot_pin_active();
+
+	pinned_policy_snapshot = policy;
+	policy_snapshot_is_pinned = 1;
+	return policy;
+}
+
+/*
+ * policy_snapshot_unpin_current - unpin a thread policy generation
+ * @policy: snapshot returned by policy_snapshot_pin_current().
+ * Returns nothing.
+ */
+static void policy_snapshot_unpin_current(struct policy_snapshot *policy)
+{
+	if (policy_snapshot_is_pinned && pinned_policy_snapshot == policy) {
+		pinned_policy_snapshot = NULL;
+		policy_snapshot_is_pinned = 0;
+	}
+	policy_snapshot_put(policy);
 }
 
 /*
@@ -187,6 +318,7 @@ static struct policy_snapshot *policy_snapshot_create(char *identity)
 		free(identity);
 		return NULL;
 	}
+	atomic_init(&policy->refs, 1);
 
 	if (rules_create(&policy->rules)) {
 		free(identity);
@@ -403,12 +535,46 @@ static FILE *open_file(char **identity)
  */
 static void log_policy_update_failure(void)
 {
-	if (active_policy)
+	struct policy_snapshot *policy;
+
+	policy = atomic_load_explicit(&active_policy, memory_order_acquire);
+	if (policy)
 		msg(LOG_ERR, "Daemon configuration update failed; "
 		    "previous policy preserved");
 	else
 		msg(LOG_ERR, "Daemon configuration update failed; "
 		    "no policy installed");
+}
+
+/*
+ * copy_syslog_format - copy syslog format for one policy build
+ * @_config: daemon configuration containing syslog_format.
+ * @out: receives a copied syslog_format string, or NULL when absent.
+ *
+ * The daemon updates config.syslog_format under the legacy rule mutex during
+ * SIGHUP reconfiguration. Snapshot builds only need the mutex long enough to
+ * copy the string; holding it while parsing policy would block decisions.
+ *
+ * Returns 0 on success or 1 on allocation failure.
+ */
+static int copy_syslog_format(const conf_t *_config, char **out)
+{
+	int had_format = 0;
+
+	*out = NULL;
+	lock_rule();
+	if (_config && _config->syslog_format) {
+		had_format = 1;
+		*out = strdup(_config->syslog_format);
+	}
+	unlock_rule();
+
+	if (had_format && *out == NULL) {
+		msg(LOG_ERR, "No memory for syslog_format");
+		return 1;
+	}
+
+	return 0;
 }
 
 /*
@@ -418,32 +584,44 @@ static void log_policy_update_failure(void)
  */
 static void publish_policy_snapshot(struct policy_snapshot *policy)
 {
-	struct policy_snapshot *old = active_policy;
+	struct policy_snapshot *old;
+	time_t now;
 
 	policy->rule_count = policy->rules.cnt;
 	policy->rules_proc_status_mask =
 		rules_get_proc_status_mask(&policy->rules);
 
 	/*
-	 * Transaction point: after this assignment, new decisions use the
+	 * Transaction point: after this exchange, new decisions use the
 	 * candidate policy. Everything before this must be able to fail while
 	 * leaving the old active_policy untouched.
+	 *
+	 * The candidate arrives with one reference, which becomes the active
+	 * pointer's reference. Readers that already pinned the old generation
+	 * continue using it until they drop their references below.
 	 */
-	active_policy = policy;
-	policy_metrics_record_ruleset_update();
-	atomic_store_explicit(&active_rules_proc_status_mask,
-			      policy->rules_proc_status_mask,
-			      memory_order_release);
-	atomic_store_explicit(&active_syslog_proc_status_mask,
-			      policy->syslog_proc_status_mask,
-			      memory_order_release);
+	pthread_mutex_lock(&policy_snapshot_lock);
+	now = time(NULL);
+	policy->effective_since = now == (time_t)-1 ? 0 : now;
+	policy->generation = atomic_fetch_add_explicit(
+		&next_policy_generation, 1, memory_order_relaxed) + 1;
+	old = atomic_exchange_explicit(&active_policy, policy,
+				       memory_order_acq_rel);
+	policy_metrics_record_ruleset_update(policy->generation,
+					     policy->effective_since);
+	pthread_mutex_unlock(&policy_snapshot_lock);
 
 	if (policy->rule_file_identity)
 		msg(LOG_INFO, "Ruleset identity: %s",
 		    policy->rule_file_identity);
 	msg(LOG_INFO, "Daemon rules updated");
 
-	policy_snapshot_destroy(old);
+	/*
+	 * Drop the old active reference after publishing. If a reader still has
+	 * the old snapshot pinned, this only decrements the count; final
+	 * reclamation happens when the last reader calls policy_snapshot_put().
+	 */
+	policy_snapshot_put(old);
 }
 
 /*
@@ -462,6 +640,7 @@ static int build_policy_snapshot(const conf_t *_config, FILE *f,
 {
 	int rc, lineno = 1;
 	char *line = NULL;
+	char *syslog_format = NULL;
 	size_t len = 0;
 	struct policy_snapshot *policy = policy_snapshot_create(identity);
 
@@ -469,6 +648,10 @@ static int build_policy_snapshot(const conf_t *_config, FILE *f,
 	if (!policy)
 		return 1;
 
+	if (copy_syslog_format(_config, &syslog_format)) {
+		policy_snapshot_put(policy);
+		return 1;
+	}
 
 	msg(LOG_DEBUG, "Loading rule file:");
 
@@ -480,7 +663,8 @@ static int build_policy_snapshot(const conf_t *_config, FILE *f,
 		rc = rules_append(&policy->rules, line, lineno);
 		if (rc) {
 			free(line);
-			policy_snapshot_destroy(policy);
+			free(syslog_format);
+			policy_snapshot_put(policy);
 			return 1;
 		}
 		lineno++;
@@ -490,21 +674,24 @@ static int build_policy_snapshot(const conf_t *_config, FILE *f,
 	if (ferror(f)) {
 		msg(LOG_ERR, "Error reading rules file (%s)",
 		    strerror(errno));
-		policy_snapshot_destroy(policy);
+		free(syslog_format);
+		policy_snapshot_put(policy);
 		return 1;
 	}
 
 	if (policy->rules.cnt == 0) {
 		msg(LOG_INFO, "No rules in file - exiting");
-		policy_snapshot_destroy(policy);
+		free(syslog_format);
+		policy_snapshot_put(policy);
 		return 1;
 	} else {
 		msg(LOG_DEBUG, "Loaded %u rules", policy->rules.cnt);
 	}
 
-	rc = parse_syslog_format(policy, _config->syslog_format);
+	rc = parse_syslog_format(policy, syslog_format);
+	free(syslog_format);
 	if (!rc || policy->num_fields == 0) {
-		policy_snapshot_destroy(policy);
+		policy_snapshot_put(policy);
 		return 1;
 	}
 
@@ -561,25 +748,74 @@ int load_rules_from_stream(const conf_t *_config, FILE *f)
 	return 0;
 }
 
+/*
+ * validate_rules_from_stream - parse policy without publishing it.
+ * @f: rule stream positioned at the beginning.
+ *
+ * Returns 0 when the daemon parser accepts the candidate policy, 1 otherwise.
+ */
+int validate_rules_from_stream(FILE *f)
+{
+	conf_t validation_config = {
+		.syslog_format = VALIDATION_SYSLOG_FORMAT
+	};
+	struct policy_snapshot *policy = NULL;
+
+	if (!f)
+		return 1;
+
+	/*
+	 * Rule validation only needs a valid syslog_format so the daemon policy
+	 * snapshot parser can run without depending on /etc/fapolicyd.conf.
+	 */
+	if (build_policy_snapshot(&validation_config, f, NULL, &policy))
+		return 1;
+
+	policy_snapshot_put(policy);
+	return 0;
+}
+
 void destroy_rules(void)
 {
-	policy_snapshot_destroy(active_policy);
-	active_policy = NULL;
-	atomic_store_explicit(&active_rules_proc_status_mask, 0,
-			      memory_order_release);
-	atomic_store_explicit(&active_syslog_proc_status_mask, 0,
-			      memory_order_release);
+	struct decision_context *ctx = decision_context_current();
+	struct policy_snapshot *policy, *pinned;
+
+	pthread_mutex_lock(&policy_snapshot_lock);
+	policy = atomic_exchange_explicit(&active_policy, NULL,
+					  memory_order_acq_rel);
+	atomic_store_explicit(&next_policy_generation, 0,
+			      memory_order_relaxed);
+	pthread_mutex_unlock(&policy_snapshot_lock);
+
+	pinned = pinned_policy_snapshot;
+	pinned_policy_snapshot = NULL;
+	policy_snapshot_is_pinned = 0;
+	policy_snapshot_put(pinned);
+	policy_snapshot_put(policy);
+
 
 	if (stop) {
-		free(working_buffer);
-		working_buffer = NULL;
+		free(ctx->working_buffer);
+		ctx->working_buffer = NULL;
 	}
 }
 
 unsigned int policy_get_syslog_proc_status_mask(void)
 {
-	return atomic_load_explicit(&active_syslog_proc_status_mask,
-				    memory_order_acquire);
+	struct policy_snapshot *policy;
+	unsigned int mask = 0;
+	int release;
+
+	/*
+	 * Separate mask getters are kept for existing callers. Code that needs
+	 * both rule and syslog masks should use policy_get_proc_status_mask()
+	 * so both values definitely come from one pinned generation.
+	 */
+	policy = policy_snapshot_begin_read(&release);
+	if (policy)
+		mask = policy->syslog_proc_status_mask;
+	policy_snapshot_end_read(policy, release);
+	return mask;
 }
 
 /*
@@ -589,8 +825,45 @@ unsigned int policy_get_syslog_proc_status_mask(void)
  */
 unsigned int policy_get_rules_proc_status_mask(void)
 {
-	return atomic_load_explicit(&active_rules_proc_status_mask,
-				    memory_order_acquire);
+	struct policy_snapshot *policy;
+	unsigned int mask = 0;
+	int release;
+
+	/*
+	 * This returns one field from the currently pinned generation when the
+	 * caller is inside a decision, otherwise from a short-lived active
+	 * snapshot reference.
+	 */
+	policy = policy_snapshot_begin_read(&release);
+	if (policy)
+		mask = policy->rules_proc_status_mask;
+	policy_snapshot_end_read(policy, release);
+	return mask;
+}
+
+/*
+ * policy_get_proc_status_mask - return all active policy proc-status needs
+ * @void: no arguments are required.
+ * Returns the combined rule and syslog proc-status mask for one generation.
+ */
+unsigned int policy_get_proc_status_mask(void)
+{
+	struct policy_snapshot *policy;
+	unsigned int mask = 0;
+	int release;
+
+	policy = policy_snapshot_begin_read(&release);
+	if (policy) {
+		/*
+		 * Read both masks from the same snapshot. Splitting this into
+		 * independent globals lets reload mix old rule requirements
+		 * with new syslog fields, which is exactly what snapshots avoid.
+		 */
+		mask = policy->rules_proc_status_mask;
+		mask |= policy->syslog_proc_status_mask;
+	}
+	policy_snapshot_end_read(policy, release);
+	return mask;
 }
 
 /*
@@ -609,11 +882,11 @@ void set_reload_rules(void)
 }
 
 /*
- * ff - pending reload rule file opened before taking the rule lock.
+ * ff - pending reload rule file opened before parsing starts.
  * ff_identity - SHA256 identity for @ff, transferred to the new snapshot.
  *
- * load_rule_file() prepares these so do_reload_rules() can spend the locked
- * section parsing and publishing rather than opening and hashing policy files.
+ * load_rule_file() prepares these so do_reload_rules() can spend its time
+ * parsing and publishing rather than opening and hashing policy files.
  */
 static FILE * ff = NULL;
 static char *ff_identity;
@@ -734,7 +1007,19 @@ static char *format_value(int item, unsigned int num, decision_t results,
 
 		} else { // UID/GID only log first 32
 			out = malloc(NGID_LIMIT*12);
-			if (out && subj->set) {
+			if (out == NULL)
+				return NULL;
+
+			/*
+			 * A process can exit while a non-permission event is being
+			 * reported.  Failed procfs lookups and incomplete status data
+			 * must not turn logging into a NULL dereference or an
+			 * uninitialized string read.
+			 */
+			if (subj == NULL || subj->set == NULL ||
+			    attr_set_empty(subj->set)) {
+				strcpy(out, "?");
+			} else {
 				char buf[12];
 				char *ptr = out;
 				int cnt = 0;
@@ -756,8 +1041,9 @@ static char *format_value(int item, unsigned int num, decision_t results,
 					ptr = stpcpy(ptr, buf);
 					cnt++;
 				}
-			} else if (out)
-				strcpy(out, "?");
+				if (ptr == out)
+					strcpy(out, "?");
+			}
 		}
 	}
 	return out;
@@ -782,30 +1068,51 @@ static void *fmemccpy(void* restrict dst, const void* restrict src, size_t n)
 }
 
 
-static void log_it(const struct policy_snapshot *policy, unsigned int num,
-		   decision_t results, event_t *e)
+/*
+ * policy_log_record_format - fully render one decision log record.
+ * @e: event whose attributes must be materialized before a permission reply.
+ * @record: owned destination retained until post-reply emission.
+ *
+ * Returns nothing.  The formatted text is copied out of the worker buffer so
+ * the post-reply emitter cannot make lazy process or file lookups.
+ */
+static void policy_log_record_format(struct policy_log_record *record,
+		event_t *e)
 {
+	struct decision_context *ctx = decision_context_current();
 	struct decision_timing_span timing;
-	int mode = results & SYSLOG ? LOG_INFO : LOG_DEBUG;
+	int mode;
 	unsigned int i;
 	size_t dsize;
 	ptrdiff_t written;
 	char *p1, *p2, *val;
 
+	if (record == NULL)
+		return;
+
+	record->enabled = false;
+	if (record->policy == NULL)
+		return;
+	mode = record->results & SYSLOG ? LOG_INFO : LOG_DEBUG;
+
 	decision_timing_stage_begin(
 		DECISION_TIMING_STAGE_SYSLOG_DEBUG_FORMAT, &timing);
-	if (working_buffer == NULL) {
-		working_buffer = malloc(WB_SIZE);
-		if (working_buffer == NULL) {
-			msg(LOG_ERR, "No working buffer for logging");
+	if (ctx->working_buffer == NULL) {
+		ctx->working_buffer = malloc(WB_SIZE);
+		if (ctx->working_buffer == NULL) {
+			strcpy(record->message, "No working buffer for logging");
+			record->policy = NULL;
+			record->priority = LOG_ERR;
+			record->enabled = true;
 			decision_timing_stage_end(&timing);
 			return;
 		}
 	}
 
+	ctx->working_buffer[0] = '\0';
 	dsize = WB_SIZE;
-	p1 = p2 = working_buffer; // Dummy assignment for p1 to quiet warnings
-	for (i = 0; i < policy->num_fields && dsize; i++)
+	p1 = p2 = ctx->working_buffer; // Dummy assignment for p1 to quiet warnings
+	for (i = 0; i < record->policy->num_fields && dsize; i++)
 	{
 		if (dsize < WB_SIZE) {
 			// This is skipped first pass, p1 is initialized below
@@ -815,19 +1122,19 @@ static void log_it(const struct policy_snapshot *policy, unsigned int num,
 				break;
 			dsize -= (size_t)written;
 		}
-		p1 = fmemccpy(p2, policy->fields[i].name, dsize);
+		p1 = fmemccpy(p2, record->policy->fields[i].name, dsize);
 		written = p1 - p2;
 		if ((size_t)written > dsize)
 			break;
 		dsize -= (size_t)written;
-		if (policy->fields[i].item != F_COLON) {
+		if (record->policy->fields[i].item != F_COLON) {
 			p2 = fmemccpy(p1, "=", dsize);
 			written = p2 - p1;
 			if ((size_t)written > dsize)
 				break;
 			dsize -= (size_t)written;
-			val = format_value(policy->fields[i].item, num,
-					   results, e);
+			val = format_value(record->policy->fields[i].item,
+					   record->rule_num, record->results, e);
 			p1 = fmemccpy(p2, val ? val : "?", dsize);
 			written = p1 - p2;
 			if ((size_t)written > dsize) {
@@ -838,32 +1145,67 @@ static void log_it(const struct policy_snapshot *policy, unsigned int num,
 			free(val);
 		}
 	}
-	working_buffer[WB_SIZE-1] = 0;	// Just in case
-	msg(mode, "%s", working_buffer);
+	ctx->working_buffer[WB_SIZE-1] = 0;	// Just in case
+	strcpy(record->message, ctx->working_buffer);
+	record->policy = NULL;
+	record->priority = mode;
+	record->enabled = true;
 	decision_timing_stage_end(&timing);
 }
 
+/*
+ * policy_log_record_emit - emit a pre-rendered decision log record.
+ * @record: fully formatted log text captured during policy evaluation.
+ *
+ * Returns nothing. This only queues or writes the finished text; it never
+ * consults the event after the fanotify response is sent.
+ */
+static void policy_log_record_emit(const struct policy_log_record *record)
+{
+	decision_timing_driver_t previous_driver;
+
+	if (record == NULL || !record->enabled)
+		return;
+
+	previous_driver = decision_timing_driver_push(
+		DECISION_TIMING_DRIVER_RESPONSE);
+	msg(record->priority, "%s", record->message);
+	decision_timing_driver_pop(previous_driver);
+}
 
 /*
- * process_event_with_source - evaluate policy and report decision source
+ * process_event_evaluate - evaluate policy and optionally delay logging
  * @e: event to evaluate.
  * @source: optional output receiving rule or fallthrough source.
+ * @response_timing: optional response timing span started after evaluation.
+ * @log_record: optional destination for a delayed log record.
  *
- * Returns the access decision. A no-opinion policy result remains compatible
- * with historical behavior by returning ALLOW and reporting fallthrough.
+ * Returns the access decision. When @log_record is supplied and the caller is
+ * using a pinned policy snapshot, decision logging is captured for later
+ * emission. Otherwise logging happens before a temporary policy reference is
+ * released.
  */
-decision_t process_event_with_source(event_t *e, decision_source_t *source,
-		struct decision_timing_span *response_timing)
+static decision_t process_event_evaluate(event_t *e,
+		decision_source_t *source,
+		struct decision_timing_span *response_timing,
+		struct policy_log_record *log_record)
 {
 	decision_t results = NO_OPINION;
-	struct policy_snapshot *policy = active_policy;
+	decision_t decision;
+	struct policy_snapshot *policy;
 	decision_timing_driver_t previous_driver;
 	struct decision_timing_span eval_timing;
+	struct policy_log_record immediate_log;
+	struct policy_log_record *record;
 	lnode *r;
+	int release_policy;
 
+	if (log_record)
+		memset(log_record, 0, sizeof(*log_record));
 	if (source)
 		*source = DECISION_SOURCE_FALLTHROUGH;
 
+	policy = policy_snapshot_begin_read(&release_policy);
 	if (!policy) {
 		if (response_timing)
 			decision_timing_stage_begin(
@@ -872,7 +1214,11 @@ decision_t process_event_with_source(event_t *e, decision_source_t *source,
 		return ALLOW;
 	}
 
-	/* Use a local cursor so concurrent readers do not share list state. */
+	/*
+	 * The snapshot reference keeps rules, attr sets, and syslog fields
+	 * alive for this whole evaluation. The list cursor is local so
+	 * concurrent readers can walk the same immutable rule list safely.
+	 */
 	//int cnt = 0;
 	previous_driver = decision_timing_driver_push(
 		DECISION_TIMING_DRIVER_EVALUATION);
@@ -899,10 +1245,32 @@ decision_t process_event_with_source(event_t *e, decision_source_t *source,
 	// Output some information if debugging on or syslogging requested
 	if ( (results & SYSLOG) || (debug_mode == 1) ||
 	     (debug_mode > 1 && (results & DENY)) ) {
+		/*
+		 * FIXME: Pre-reply log formatting, and object trust added to
+		 * FAN_AUDIT in reply_event_write(), can lazily hash files or
+		 * invoke libmagic. Investigate cached audit values and
+		 * splitting live subject capture from post-reply object work.
+		 */
+		if (log_record) {
+			/*
+			 * Permission events keep the process pinned until the caller
+			 * writes a verdict.  Resolve every syslog field now, then let
+			 * the caller defer only the potentially blocking log delivery.
+			 */
+			record = log_record;
+		} else {
+			memset(&immediate_log, 0, sizeof(immediate_log));
+			record = &immediate_log;
+		}
 		previous_driver = decision_timing_driver_push(
 			DECISION_TIMING_DRIVER_RESPONSE);
-		log_it(policy, r ? r->num : 0xFFFFFFFF, results, e);
+		record->policy = policy;
+		record->rule_num = r ? r->num : 0xFFFFFFFF;
+		record->results = results;
+		policy_log_record_format(record, e);
 		decision_timing_driver_pop(previous_driver);
+		if (!log_record)
+			policy_log_record_emit(record);
 	}
 
 	// Record which rule (rules are 1 based when listed by the cli tool)
@@ -914,9 +1282,32 @@ decision_t process_event_with_source(event_t *e, decision_source_t *source,
 
 	// If we are not in permissive mode, return any decision
 	if (results != NO_OPINION)
-		return results;
+		decision = results;
+	else
+		decision = ALLOW;
 
-	return ALLOW;
+	/*
+	 * All callers format logs before releasing the policy snapshot because the
+	 * formatter reads its syslog field array. Permission callers retain only
+	 * the owned text for emission after the fanotify response is written.
+	 */
+	policy_snapshot_end_read(policy, release_policy);
+	return decision;
+}
+
+/*
+ * process_event_with_source - evaluate policy and report decision source
+ * @e: event to evaluate.
+ * @source: optional output receiving rule or fallthrough source.
+ * @response_timing: optional response timing span started after evaluation.
+ *
+ * Returns the access decision. A no-opinion policy result remains compatible
+ * with historical behavior by returning ALLOW and reporting fallthrough.
+ */
+decision_t process_event_with_source(event_t *e, decision_source_t *source,
+		struct decision_timing_span *response_timing)
+{
+	return process_event_evaluate(e, source, response_timing, NULL);
 }
 
 /*
@@ -930,6 +1321,8 @@ decision_t process_event(event_t *e)
 }
 
 #ifdef FAN_AUDIT_RULE_NUM
+static int response_info_supported = 0;
+
 static int test_info_api(int fd)
 {
 	int rc;
@@ -952,17 +1345,93 @@ static int test_info_api(int fd)
 }
 #endif
 
-void reply_event(int fd, const struct fanotify_event_metadata *metadata,
+/*
+ * The daemon has one fanotify permission group. Keep its original descriptor
+ * number after shutdown so workers holding that number can recognize a retired
+ * group instead of writing to an unrelated file that reused the descriptor.
+ */
+static pthread_rwlock_t response_fd_lock = PTHREAD_RWLOCK_INITIALIZER;
+static int managed_response_fd = -1;
+static bool managed_response_closed = true;
+
+/*
+ * reply_event_init - pre-probe extended fanotify response support.
+ * @fd: fanotify listener fd used for permission responses.
+ * Returns 0 on success or 1 when initialization cannot be attempted.
+ */
+int reply_event_init(int fd)
+{
+#ifdef FAN_AUDIT_RULE_NUM
+	if (fd < 0) {
+		errno = EBADF;
+		msg(LOG_ERR,
+		    "Cannot initialize fanotify response info support: "
+		    "bad fd (%s)", strerror(errno));
+		response_info_supported = 0;
+		return 1;
+	}
+
+	response_info_supported = test_info_api(fd);
+#endif
+	pthread_rwlock_wrlock(&response_fd_lock);
+	managed_response_fd = fd;
+	managed_response_closed = false;
+	pthread_rwlock_unlock(&response_fd_lock);
+	return 0;
+}
+
+/*
+ * reply_event_close_group - retire and close the permission fanotify group.
+ * @group_fd: atomic descriptor owned by notify.c.
+ *
+ * Normal shutdown closes the group before joining threads because a worker
+ * can be blocked in a watched open that only group closure can release after
+ * the main reader exits. Serialize that close with response writes and retain
+ * the original descriptor number so late worker cleanup cannot write to a
+ * reused descriptor. This function is not async-signal-safe.
+ *
+ * Returns nothing.
+ */
+void reply_event_close_group(atomic_int *group_fd)
+{
+	int fd;
+
+	if (group_fd == NULL)
+		return;
+
+	pthread_rwlock_wrlock(&response_fd_lock);
+	managed_response_closed = true;
+	fd = atomic_exchange_explicit(group_fd, -1, memory_order_relaxed);
+	if (fd >= 0)
+		(void)close(fd);
+	pthread_rwlock_unlock(&response_fd_lock);
+}
+
+/*
+ * reply_event_write - write a fanotify response without closing event fd.
+ * @fd: fanotify listener fd used for permission responses.
+ * @metadata: permission event metadata to answer.
+ * @reply: FAN_ALLOW/FAN_DENY response bits.
+ * @e: optional event used for audit response details.
+ *
+ * Returns nothing. The caller keeps ownership of metadata->fd and closes it
+ * after writing the response; permission-event log fields are pre-rendered.
+ */
+static void reply_event_write(int fd,
+		const struct fanotify_event_metadata *metadata,
 		unsigned reply, event_t *e)
 {
 	struct decision_timing_span prep_timing;
 	struct decision_timing_span write_timing;
 
 #ifdef FAN_AUDIT_RULE_NUM
-	static int use_new = 2;
-	if (use_new == 2)
-		use_new = test_info_api(fd);
-	if (reply & FAN_AUDIT && use_new) {
+	/*
+	 * FIXME: Persist FAN_ENABLE_AUDIT support across policy reloads, mask
+	 * FAN_AUDIT when unavailable, and investigate safely retrying a failed
+	 * FAN_INFO response as a plain response so permission events are
+	 * answered.
+	 */
+	if (reply & FAN_AUDIT && response_info_supported) {
 		struct fan_audit_response f;
 		subject_attr_t *sn;
 		object_attr_t *obj;
@@ -1020,9 +1489,22 @@ void reply_event(int fd, const struct fanotify_event_metadata *metadata,
 		    FAILURE_REASON_RESPONSE_WRITE_FAILURE);
 	decision_timing_stage_end(&write_timing);
 out:
-	// Close this last so that no other thread can open a file which
-	// reclaims this fd number before we render a decision.
-	close(metadata->fd);
+	return;
+}
+
+void reply_event(int fd, const struct fanotify_event_metadata *metadata,
+		unsigned reply, event_t *e)
+{
+	int managed = managed_response_fd >= 0 && fd == managed_response_fd;
+
+	if (managed)
+		pthread_rwlock_rdlock(&response_fd_lock);
+	if (!managed || !managed_response_closed)
+		reply_event_write(fd, metadata, reply, e);
+	if (managed)
+		pthread_rwlock_unlock(&response_fd_lock);
+	if (metadata->fd >= 0)
+		close(metadata->fd);
 }
 
 /*
@@ -1062,6 +1544,8 @@ static void log_event_build_deny(const decision_event_t *decision_event)
 void make_policy_decision(decision_event_t *decision_event, int fd,
 		uint64_t mask)
 {
+	const struct decision_config *decision_config = decision_config_pin();
+	struct policy_snapshot *policy_snapshot;
 	const struct fanotify_event_metadata *metadata =
 		&decision_event->metadata;
 	event_t e = { 0 };
@@ -1069,10 +1553,18 @@ void make_policy_decision(decision_event_t *decision_event, int fd,
 	event_t *metric_event = NULL;
 	decision_source_t source = DECISION_SOURCE_FALLTHROUGH;
 	struct decision_timing_span event_timing;
-	struct decision_timing_span rule_wait_timing;
 	struct decision_timing_span response_timing = { 0 };
 	decision_timing_driver_t previous_driver;
+	struct policy_log_record log_record = { 0 };
+	bool log_build_deny = false;
+	bool event_fd_closed = false;
 
+	/*
+	 * Pin before new_event(): building subject attributes may call
+	 * policy_get_proc_status_mask(). That mask must describe the same
+	 * generation that rule evaluation and syslog formatting will use.
+	 */
+	policy_snapshot = policy_snapshot_pin_current();
 	decision_timing_stage_begin(DECISION_TIMING_STAGE_EVENT_BUILD,
 				    &event_timing);
 	if (decision_event->subject_slot == DECISION_EVENT_NO_SLOT)
@@ -1080,18 +1572,18 @@ void make_policy_decision(decision_event_t *decision_event, int fd,
 	decision_event->completed_subject_slot = DECISION_EVENT_NO_SLOT;
 	if (new_event(metadata, &e)) {
 		decision = FAN_DENY;
-		log_event_build_deny(decision_event);
+		log_build_deny = true;
 	} else {
 		decision_timing_stage_end(&event_timing);
 		metric_event = &e;
-		decision_timing_stage_begin(
-			DECISION_TIMING_STAGE_RULE_LOCK_WAIT,
-			&rule_wait_timing);
-		lock_rule();
-		decision_timing_stage_end(&rule_wait_timing);
-		decision = process_event_with_source(&e, &source,
-						     &response_timing);
-		unlock_rule();
+		/*
+		 * No rule mutex is needed here. policy_snapshot_pin_current()
+		 * keeps the selected immutable generation alive while reload can
+		 * parse and publish a replacement without blocking decisions.
+		 */
+		decision = process_event_evaluate(&e, &source,
+						  &response_timing,
+						  &log_record);
 	}
 	if (metric_event == NULL)
 		decision_timing_stage_end(&event_timing);
@@ -1110,35 +1602,66 @@ void make_policy_decision(decision_event_t *decision_event, int fd,
 
 		// If permissive, always allow and honor the audit bit
 		// if not in debug mode
-		if (__atomic_load_n(&config.permissive, __ATOMIC_RELAXED))
-			reply_event(fd, metadata, FAN_ALLOW | (decision & AUDIT),
-					metric_event);
+		if (decision_config_permissive(decision_config))
+			reply_event_write(fd, metadata,
+					  FAN_ALLOW | (decision & AUDIT),
+					  metric_event);
 		else
-			reply_event(fd, metadata, decision & FAN_RESPONSE_MASK,
-					metric_event);
+			reply_event_write(fd, metadata,
+					  decision & FAN_RESPONSE_MASK,
+					  metric_event);
 		decision_timing_driver_pop(previous_driver);
+		/* Log fields were materialized before the reply, so release it now. */
+		if (metadata->fd >= 0) {
+			close(metadata->fd);
+			event_fd_closed = true;
+		}
 	}
+	/*
+	 * process_event_evaluate() rendered the complete decision log while this
+	 * permission event still pinned the subject. Emit only that owned text
+	 * after the verdict so journald, rsyslog, or another logging component
+	 * cannot delay the fanotify response.
+	 */
+	if (log_build_deny)
+		log_event_build_deny(decision_event);
+	else
+		policy_log_record_emit(&log_record);
+	if (!event_fd_closed && metadata->fd >= 0)
+		close(metadata->fd);
 	decision_timing_stage_end(&response_timing);
 
 	if (decision_event->subject_slot != DECISION_EVENT_NO_SLOT &&
 	    event_subject_slot_is_unblocked(decision_event->subject_slot))
 		decision_event->completed_subject_slot =
 			decision_event->subject_slot;
+	policy_snapshot_unpin_current(policy_snapshot);
+	decision_config_unpin(decision_config);
 }
 
 
 void policy_no_audit(void)
 {
-	if (active_policy)
-		rules_unsupport_audit(&active_policy->rules);
+	struct policy_snapshot *policy;
+
+	/*
+	 * This runs during fanotify initialization, before decision workers are
+	 * active. Hold the publication lock anyway so the active pointer cannot
+	 * change while the one permitted in-place rule adjustment is made.
+	 */
+	pthread_mutex_lock(&policy_snapshot_lock);
+	policy = atomic_load_explicit(&active_policy, memory_order_acquire);
+	if (policy)
+		rules_unsupport_audit(&policy->rules);
+	pthread_mutex_unlock(&policy_snapshot_lock);
 }
 
 /*
  * policy_rule_hits_report - write per-rule hit counters for the active policy.
  * @f: output stream.
  *
- * The rule mutex protects the active snapshot from reload destruction while
- * the report walks rule nodes and source text.
+ * A snapshot reference protects the active rules while the report walks rule
+ * nodes and source text.
  */
 void policy_rule_hits_report(FILE *f)
 {
@@ -1157,13 +1680,18 @@ void policy_rule_hits_report(FILE *f)
 void policy_rule_hits_report_reset(FILE *f, int reset)
 {
 	struct policy_snapshot *policy;
+	int release_policy;
 
-	if (f == NULL || active_policy == NULL)
+	if (f == NULL)
 		return;
 
-	lock_rule();
-	policy = active_policy;
+	/*
+	 * Reports are not permission events, so they take their own short
+	 * snapshot reference. A concurrent reload may publish a new generation,
+	 * but this report keeps walking the generation it started with.
+	 */
+	policy = policy_snapshot_begin_read(&release_policy);
 	if (policy)
 		rules_hits_report_reset(f, &policy->rules, reset);
-	unlock_rule();
+	policy_snapshot_end_read(policy, release_policy);
 }
