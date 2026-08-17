@@ -4,12 +4,12 @@
 %if %{defined eln_build}
 %global selinuxtype targeted
 %global moduletype contrib
-%define semodule_version master
+%define semodule_version main
 %endif
 
 Summary: Application Whitelisting Daemon
 Name: fapolicyd
-Version: 1.4.3
+Version: 1.5
 Release: 1%{?dist}
 License: GPL-3.0-or-later
 URL: http://people.redhat.com/sgrubb/fapolicyd
@@ -38,9 +38,6 @@ Requires(pre): shadow-utils
 Requires(post): systemd-units
 Requires(preun): systemd-units
 Requires(postun): systemd-units
-
-# applied in CI only
-Patch2: fapolicyd-selinux-var-run.patch
 
 %description
 Fapolicyd (File Access Policy Daemon) implements application whitelisting
@@ -80,20 +77,6 @@ The %{name}-selinux package contains selinux policy for the %{name} daemon.
 %endif
 
 
-%if %{defined eln_build}
-%if 0%{?fedora} < 40
-%define selinux_var_run 1
-%endif
-
-%if 0%{?rhel} < 10
-%define selinux_var_run 1
-%endif
-
-%if %{defined selinux_var_run}
-%patch -P2 -R -p1 -b .selinux
-%endif
-%endif
-
 # generate rules for python
 sed -i "s|%python2_path%|`readlink -f %{__python2}`|g" rules.d/*.rules
 sed -i "s|%python3_path%|`readlink -f %{__python3}`|g" rules.d/*.rules
@@ -116,7 +99,7 @@ EOF
 
 %build
 ./autogen.sh
-configure_flags="--with-audit --with-rpm --disable-shared"
+configure_flags="--with-perf-test --with-audit --with-rpm --disable-shared"
 
 %if %{defined asan_build}
 configure_flags="$configure_flags --with-asan"
@@ -269,6 +252,7 @@ fi
 %attr(644,root,root) %{_tmpfilesdir}/%{name}.conf
 %attr(755,root,root) %{_sbindir}/%{name}
 %attr(755,root,root) %{_sbindir}/%{name}-cli
+%attr(755,root,root) %{_sbindir}/%{name}-perf-test
 %attr(755,root,root) %{_bindir}/%{name}-rpm-loader
 %attr(755,root,root) %{_sbindir}/fagenrules
 %attr(644,root,root) %{_mandir}/man8/*
@@ -304,5 +288,5 @@ fi
 %endif
 
 %changelog
-* Wed Nov 26 2025 Petr Lautrbach <lautrbach@redhat.com> - 1.4.3-1
+* Wed May 20 2026 Petr Lautrbach <lautrbach@redhat.com> - 1.5-1
 - New release

@@ -28,6 +28,7 @@
 #include <ftw.h>
 #include <stdbool.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -72,6 +73,26 @@ static int ftw_add_list_append(const char *fpath,
 		} else {
 			msg(LOG_INFO, "Skipping non regular file: %s", fpath);
 		}
+	} else if (typeflag == FTW_SL) {
+		char target[PATH_MAX];
+		ssize_t len = readlink(fpath, target, sizeof (target) - 1);
+		if (len == -1) {
+			msg(LOG_ERR, "Cannot read value of symbolic link %s: %s",
+				fpath, strerror(errno));
+			return FTW_CONTINUE;
+		}
+		target[len] = '\0';
+		struct stat st;
+		if (stat(fpath, &st) == -1) {
+			msg(LOG_WARNING, "Cannot stat symbolic link %s pointing to %s: %s",
+				fpath, target, strerror(errno));
+		} else if (target[0] != '/' && realpath(fpath, target) == NULL) {
+			msg(LOG_WARNING, "Cannot resolve symbolic link %s: %s",
+				fpath, strerror(errno));
+		} else {
+			msg(LOG_INFO, "Skipping symbolic link %s: "
+				"consider adding target %s", fpath, target);
+		}
 	}
 	return FTW_CONTINUE;
 }
@@ -104,13 +125,16 @@ static int add_list_load_path(const char *path)
 
 	if (S_ISDIR(sb.st_mode))
 		rc = nftw(path, &ftw_add_list_append, FTW_NOPENFD, FTW_FLAGS);
-	else {
+	else if (S_ISREG(sb.st_mode)) {
 		char *tmp = strdup(path);
 		if (!tmp)
 			return CLI_EXIT_INTERNAL;
 		rc = list_append(&add_list, tmp, NULL);
 		if (rc)
 			free(tmp);
+	} else {
+		msg(LOG_INFO, "Skipping non regular file: %s", path);
+		rc = 0;
 	}
 
 	if (rc) {
@@ -122,6 +146,26 @@ static int add_list_load_path(const char *path)
 	return CLI_EXIT_SUCCESS;
 }
 
+/**
+ * Validate trust file name provided by the CLI.
+ *
+ * @param fname Name of trust file within trust.d directory
+ * @return true if \p fname is a simple filename, false otherwise
+ */
+static bool trust_file_name_valid(const char *fname)
+{
+	if (fname == NULL || fname[0] == '\0')
+		return false;
+
+	if (strchr(fname, '/'))
+		return false;
+
+	if (strcmp(fname, ".") == 0 || strcmp(fname, "..") == 0)
+		return false;
+
+	return true;
+}
+
 int file_append(const char *path, const char *fname, bool use_filter)
 {
 	int rc;
@@ -130,8 +174,10 @@ int file_append(const char *path, const char *fname, bool use_filter)
 
 	list_init(&add_list);
 	rc = add_list_load_path(path);
-	if (rc)
+	if (rc) {
+		list_empty(&add_list); // could be partially populated by nftw
 		return rc;
+	}
 
 	if (use_filter && filter_prune_list(&add_list, NULL)) {
 		list_empty(&add_list);
@@ -144,6 +190,11 @@ int file_append(const char *path, const char *fname, bool use_filter)
 		msg(LOG_ERR,
 		    "After removing duplicates, there is nothing to add");
 		return CLI_EXIT_NOOP;
+	}
+
+	if (fname && !trust_file_name_valid(fname)) {
+		msg(LOG_ERR, "Invalid trust file name: %s", fname);
+		return CLI_EXIT_USAGE;
 	}
 
 	char *dest = fname ? fapolicyd_strcat(TRUST_DIR_PATH, fname) :
@@ -166,6 +217,11 @@ int file_delete(const char *path, const char *fname)
 	int count = 0, rc;
 
 	set_message_mode(MSG_STDERR, DBG_NO);
+
+	if (fname && !trust_file_name_valid(fname)) {
+		msg(LOG_ERR, "Invalid trust file name: %s", fname);
+		return CLI_EXIT_USAGE;
+	}
 
 	if (fname) {
 		char *file = fapolicyd_strcat(TRUST_DIR_PATH, fname);
@@ -194,6 +250,11 @@ int file_update(const char *path, const char *fname, bool use_filter)
 	set_message_mode(MSG_STDERR, DBG_NO);
 	int count = 0, rc = CLI_EXIT_SUCCESS;
 	bool filter_ready = false;
+
+	if (fname && !trust_file_name_valid(fname)) {
+		msg(LOG_ERR, "Invalid trust file name: %s", fname);
+		return CLI_EXIT_USAGE;
+	}
 
 	if (use_filter) {
 		if (filter_init())

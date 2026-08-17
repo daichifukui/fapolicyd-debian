@@ -25,16 +25,25 @@
 #ifndef NOTIFY_HEADER
 #define NOTIFY_HEADER
 
-#include <stdio.h>
 #include "conf.h"
+#include <stdio.h>
+#include <sys/fanotify.h>
 #include "mounts.h"
 
 int init_fanotify(const conf_t *config, mlist *m);
 void fanotify_update(mlist *m);
 void unmark_fanotify(mlist *m);
 void shutdown_fanotify(mlist *m);
-void decision_report(FILE *f);
+void fanotify_queue_report(FILE *f);
+void fanotify_queue_report_reset(FILE *f, int reset);
+void fanotify_defer_config_report(FILE *f);
+void fanotify_defer_fallback_report(FILE *f);
+void fanotify_defer_age_report(FILE *f);
+void fanotify_defer_health_report(FILE *f);
+void fanotify_metrics_report_reset(FILE *f, int reset);
 void handle_events(void);
+int handle_kernel_event(const struct fanotify_event_metadata *metadata);
+unsigned long getKernelQueueOverflow(void);
 void nudge_queue(void);
 
 #endif

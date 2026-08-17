@@ -43,6 +43,8 @@
 
 #include "file.h"
 #include "database.h"
+#include "decision-timing.h"
+#include "paths.h"
 #include "message.h"
 #include "process.h" // For elf info bit mask
 #include "string-util.h"
@@ -85,9 +87,13 @@ static inline void rewind_fd(int fd)
 	lseek(fd, 0, SEEK_SET);
 }
 
+// RHEL 8 does not have this define. Remove when RHEL 8 is EOL.
+#ifndef MAGIC_NO_CHECK_JSON
+#define MAGIC_NO_CHECK_JSON 0
+#endif
 
 // Initialize what we can now so that its not done each call
-void file_init(void)
+int file_init(void)
 {
 	// Setup udev
 	udev = udev_new();
@@ -108,13 +114,14 @@ void file_init(void)
 		);
 	if (magic_fast == NULL) {
 		msg(LOG_ERR, "Unable to init libmagic");
-		exit(1);
+		return 1;
 	}
 
 	// Load only essential magic rules
 	if (magic_load(magic_fast, MAGIC_PATH) != 0) {
 		msg(LOG_ERR, "Unable to load fast magic database");
-		exit(1);
+		magic_close(magic_fast);
+		return 2;
 	}
 
 	// Full magic: normal operation
@@ -122,13 +129,17 @@ void file_init(void)
 			MAGIC_NO_CHECK_ELF);
 	if (magic_full == NULL) {
 		msg(LOG_ERR, "Unable to init libmagic");
-		exit(1);
+		magic_close(magic_fast);
+		return 3;
 	}
 	// System default
 	if (magic_load(magic_full, NULL) != 0) {
 		msg(LOG_ERR, "Unable to load default magic database");
-		exit(1);
+		magic_close(magic_fast);
+		magic_close(magic_full);
+		return 4;
 	}
+	return 0;
 }
 
 
@@ -713,6 +724,59 @@ const char *classify_device(mode_t mode)
 // Hot function could benefit from aggressive optimization
 #pragma GCC push_options
 #pragma GCC optimize ("O3")
+
+/*
+ * is_shebang_delim - check if character delimits shebang tokens
+ * @ch: character to test
+ *
+ * Returns 1 if @ch is whitespace/newline used as token delimiter.
+ */
+static int is_shebang_delim(char ch)
+{
+	return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
+}
+
+/*
+ * is_env_assignment_token - check whether token is NAME=VALUE
+ * @start: first character of token
+ * @end: one past token end
+ *
+ * Returns 1 if token has '=' after at least one character, else 0.
+ */
+static int is_env_assignment_token(const char *start, const char *end)
+{
+	const char *p;
+
+	for (p = start; p < end; p++)
+		if (*p == '=')
+			return p > start;
+
+	return 0;
+}
+
+/*
+ * env_opt_needs_argument - whether env option consumes next token
+ * @start: first character of token
+ * @end: one past token end
+ *
+ * Returns 1 if the option consumes the next argument token.
+ */
+static int env_opt_needs_argument(const char *start, const char *end)
+{
+	size_t len = end - start;
+
+	if (len == 2 && start[0] == '-' &&
+	    (start[1] == 'u' || start[1] == 'C'))
+		return 1;
+
+	if (len == 7 && memcmp(start, "--unset", 7) == 0)
+		return 1;
+
+	if (len == 7 && memcmp(start, "--chdir", 7) == 0)
+		return 1;
+
+	return 0;
+}
 /*
  * extract_shebang_interpreter - parse a shebang line to find interpreter
  * @data: pointer to file header data
@@ -726,6 +790,7 @@ const char *classify_device(mode_t mode)
  *   #!/usr/local/bin/python3
  *   #!/nix/store/abc123-python-3.11/bin/python3
  *   #!/usr/bin/env python3
+ *   #!/usr/bin/env -S FOO=1 bash -eux
  *   #!/bin/env -S python3 -u
  * Returns pointer to @buf with the interpreter basename (e.g., "bash",
  * "python3"), or NULL when no interpreter can be parsed.
@@ -772,23 +837,55 @@ const char *extract_shebang_interpreter(const char *data, size_t len,
 
 	/* Check if this is 'env' (handles /any/path/env) */
 	if (basename_len == 3 && strncmp(slash, "env", 3) == 0) {
-		/* Skip to next token */
+		int end_of_options = 0;
+
+		/*
+		 * env [OPTION]... [NAME=VALUE]... COMMAND [ARG]...
+		 * Skip options and assignments until COMMAND.
+		 */
 		p = end;
 		while (*p == ' ' || *p == '\t')
 			p++;
 
-		/* Skip env flags like -S, -i, --split-string */
-		while (*p == '-') {
-			while (*p && *p != ' ' && *p != '\t')
-				p++;
+		while (*p) {
+			char *tok = p;
+			int needs_arg = 0;
+
+			end = p;
+			while (*end && !is_shebang_delim(*end))
+				end++;
+
+			if (!end_of_options && end - tok == 2 &&
+			    tok[0] == '-' && tok[1] == '-') {
+				end_of_options = 1;
+			} else if (!end_of_options && tok[0] == '-' &&
+				   !is_env_assignment_token(tok, end)) {
+				needs_arg = env_opt_needs_argument(tok, end);
+			} else if (is_env_assignment_token(tok, end)) {
+				/* NAME=VALUE tokens are not interpreters. */
+			} else {
+				p = tok;
+				break;
+			}
+
+			p = end;
 			while (*p == ' ' || *p == '\t')
 				p++;
+
+			if (needs_arg) {
+				while (*p && !is_shebang_delim(*p))
+					p++;
+				while (*p == ' ' || *p == '\t')
+					p++;
+			}
 		}
+
+		if (!*p)
+			return NULL;
 
 		/* Now p points to the interpreter */
 		end = p;
-		while (*end && *end != ' ' && *end != '\t' &&
-					      *end != '\n' && *end != '\r')
+		while (*end && !is_shebang_delim(*end))
 			end++;
 
 		/* Get basename again (env arg might have a path too) */
@@ -891,8 +988,8 @@ const char *mime_from_shebang(const char *interp)
 		return "text/x-php";
 
 	/* R / Rscript */
-	if ((len >= 7 && memcmp(interp, "Rscript", 7) == 0) || //R-core
-	    (len == 1 && interp[0] == 'r'))	// R-littler
+	if ((len >= 7 && memcmp(interp, "Rscript", 7) == 0) ||    //R-core
+	    (len == 1 && (interp[0] == 'r' || interp[0] == 'R'))) // R-littler
 		return "text/x-R";
 
 	if (len >= 8 && memcmp(interp, "ocamlrun", 8) == 0)
@@ -993,9 +1090,15 @@ char *get_file_type_from_fd(int fd, const struct file_info *i, const char *path,
 	char header[512 + 1];
 	size_t header_len = 0;
 	ssize_t header_read;
+	uint32_t elf = 0;
+	struct decision_timing_span timing;
+	struct decision_timing_span fast_timing;
+	struct decision_timing_span gather_timing;
 
 	// libmagic is unpredictable in determining elf files.
 	// We need to do it ourselves for consistency (and speed).
+	decision_timing_mime_stage_begin(
+		DECISION_TIMING_MIME_FAST_CLASSIFICATION, &fast_timing);
 	if (i->mode & S_IFREG) {
 		// If its a regular file (block devices have 0 length, too)
 		// check to see if it's empty to skip doing all of the
@@ -1003,16 +1106,23 @@ char *get_file_type_from_fd(int fd, const struct file_info *i, const char *path,
 		if (i->size == 0) {
 			strncpy(buf, "application/x-empty", blen-1);
 			buf[blen-1] = 0;
+			decision_timing_stage_end(&fast_timing);
 			return buf;
 		}
 
-		uint32_t elf = gather_elf(fd, i->size);
+		decision_timing_mime_stage_begin(
+			DECISION_TIMING_MIME_GATHER_ELF, &gather_timing);
+		elf = gather_elf(fd, i->size);
+		decision_timing_stage_end(&gather_timing);
 		if (elf & IS_ELF) {
 			ptr = classify_elf_info(elf, path);
-			if (ptr == NULL)
+			if (ptr == NULL) {
+				decision_timing_stage_end(&fast_timing);
 				return (char *)ptr;
+			}
 			strncpy(buf, ptr, blen-1);
 			buf[blen-1] = 0;
+			decision_timing_stage_end(&fast_timing);
 			return buf;
 		}
 
@@ -1034,6 +1144,7 @@ char *get_file_type_from_fd(int fd, const struct file_info *i, const char *path,
 				if (ptr) {
 					strncpy(buf, ptr, blen-1);
 					buf[blen-1] = 0;
+					decision_timing_stage_end(&fast_timing);
 					return buf;
 				}
 			}
@@ -1046,6 +1157,7 @@ char *get_file_type_from_fd(int fd, const struct file_info *i, const char *path,
 		if (ptr) {
 			strncpy(buf, ptr, blen-1);
 			buf[blen-1] = 0;
+			decision_timing_stage_end(&fast_timing);
 			return buf;
 		}
 
@@ -1055,6 +1167,7 @@ char *get_file_type_from_fd(int fd, const struct file_info *i, const char *path,
 			if (ptr) {
 				strncpy(buf, ptr, blen-1);
 				buf[blen-1] = 0;
+				decision_timing_stage_end(&fast_timing);
 				return buf;
 			}
 		}
@@ -1065,10 +1178,14 @@ char *get_file_type_from_fd(int fd, const struct file_info *i, const char *path,
 	if (ptr) {
 		strncpy(buf, ptr, blen-1);
 		buf[blen-1] = 0;
+		decision_timing_stage_end(&fast_timing);
 		return buf;
 	}
+	decision_timing_stage_end(&fast_timing);
 
-	// Do the fast classification
+	// Use libmagic when in-house classification did not identify the object.
+	decision_timing_mime_stage_begin(
+		DECISION_TIMING_MIME_LIBMAGIC_FALLBACK, &timing);
 	ptr = magic_descriptor(magic_fast, fd);
 	if (ptr == NULL ||
 	    (ptr && (memcmp(ptr, "text/plain", 10) == 0 ||
@@ -1076,9 +1193,12 @@ char *get_file_type_from_fd(int fd, const struct file_info *i, const char *path,
 		// Fall back to the whole database lookup
 		rewind_fd(fd);
 		ptr = magic_descriptor(magic_full, fd);
-		if (ptr == NULL)
+		if (ptr == NULL) {
+			decision_timing_stage_end(&timing);
 			return NULL;
+		}
 	}
+	decision_timing_stage_end(&timing);
 	char *str;
 	strncpy(buf, ptr, blen-1);
 	buf[blen-1] = 0;
@@ -1142,27 +1262,41 @@ char *get_hash_from_fd2(int fd, size_t size, file_hash_alg_t alg)
 	unsigned char *mapped;
 	char *digest = NULL;
 	size_t digest_length;
+	struct decision_timing_span timing;
 
+	decision_timing_stage_begin(DECISION_TIMING_STAGE_HASH_SHA,
+				    &timing);
 	if (size == 0) {
+		char *degenerate;
+
 		switch (alg) {
 		case FILE_HASH_ALG_SHA1:
-			return strdup(degenerate_hash_sha1);
+			degenerate = strdup(degenerate_hash_sha1);
+			break;
 		case FILE_HASH_ALG_SHA256:
-			return strdup(degenerate_hash_sha256);
+			degenerate = strdup(degenerate_hash_sha256);
+			break;
 		case FILE_HASH_ALG_SHA512:
-			return strdup(degenerate_hash_sha512);
+			degenerate = strdup(degenerate_hash_sha512);
+			break;
 		case FILE_HASH_ALG_MD5:
-			return strdup(degenerate_hash_md5);
+			degenerate = strdup(degenerate_hash_md5);
+			break;
 		default:
-			return NULL;
+			degenerate = NULL;
+			break;
 		}
+		decision_timing_stage_end(&timing);
+		return degenerate;
 	}
 
 	digest_length = file_hash_length(alg);
-	if (digest_length == 0)
+	if (digest_length == 0) {
+		decision_timing_stage_end(&timing);
 		return NULL;
+	}
 
-	mapped = mmap(0, size, PROT_READ, MAP_PRIVATE|MAP_POPULATE, fd, 0);
+	mapped = mmap(0, size, PROT_READ, MAP_SHARED|MAP_POPULATE, fd, 0);
 	if (mapped != MAP_FAILED) {
 		unsigned char hptr[SHA512_DIGEST_LENGTH];
 		int computed = 0;
@@ -1197,6 +1331,7 @@ char *get_hash_from_fd2(int fd, size_t size, file_hash_alg_t alg)
 				bytes2hex(digest, hptr, digest_length);
 		}
 	}
+	decision_timing_stage_end(&timing);
 	return digest;
 }
 
@@ -1213,10 +1348,13 @@ int get_ima_hash(int fd, file_hash_alg_t *alg, char *sha)
 	const struct ima_algo_desc *desc;
 	unsigned char tmp[2 + SHA512_LEN];
 	ssize_t len;
+	struct decision_timing_span timing;
 
 	if (alg)
 		*alg = FILE_HASH_ALG_NONE;
 
+	decision_timing_stage_begin(DECISION_TIMING_STAGE_HASH_IMA,
+				    &timing);
 	/*
 	 * digest-ng places the format type in byte 0 and the hash algorithm in
 	 * byte 1. The remaining bytes hold the binary digest whose length depends
@@ -1226,21 +1364,25 @@ int get_ima_hash(int fd, file_hash_alg_t *alg, char *sha)
 	len = fgetxattr(fd, "security.ima", tmp, sizeof(tmp));
 	if (len < 2) {
 		msg(LOG_DEBUG, "Can't read ima xattr");
+		decision_timing_stage_end(&timing);
 		return 0;
 	}
 
 	if (tmp[0] != IMA_XATTR_DIGEST_NG) {
 		msg(LOG_DEBUG, "Wrong ima xattr type");
+		decision_timing_stage_end(&timing);
 		return 0;
 	}
 
 	desc = ima_lookup_algo(tmp[1]);
 	if (desc == NULL) {
 		msg(LOG_DEBUG, "Unsupported ima hash algorithm %u", tmp[1]);
+		decision_timing_stage_end(&timing);
 		return 0;
 	}
 	if (len < (ssize_t)(2 + desc->digest_len)) {
 		msg(LOG_DEBUG, "ima xattr too small for alg %u", tmp[1]);
+		decision_timing_stage_end(&timing);
 		return 0;
 	}
 
@@ -1248,17 +1390,15 @@ int get_ima_hash(int fd, file_hash_alg_t *alg, char *sha)
 	if (alg)
 		*alg = desc->alg;
 
+	decision_timing_stage_end(&timing);
 	return 1;
 }
 
 
 static unsigned char e_ident[EI_NIDENT];
-static int read_preliminary_header(int fd)
+static inline ssize_t read_preliminary_header(int fd)
 {
-	ssize_t rc = safe_read(fd, (char *)e_ident, EI_NIDENT);
-	if (rc == EI_NIDENT)
-		return 0;
-	return 1;
+	return safe_read(fd, (char *)e_ident, EI_NIDENT);
 }
 
 
@@ -1298,7 +1438,8 @@ static int interpreter_is_trusted(const char *interp)
 	if (interp == NULL || interp[0] == 0)
 		return 0;
 
-	fd = open(interp, O_RDONLY|O_CLOEXEC);
+	// Open non-blocking in case it's a fifo
+	fd = open(interp, O_RDONLY|O_CLOEXEC|O_NONBLOCK);
 	if (fd < 0)
 		return 0;
 
@@ -1356,8 +1497,10 @@ static int looks_like_text_script(int fd)
 uint32_t gather_elf(int fd, off_t size)
 {
 	uint32_t info = 0;
+	ssize_t rc;
 
-	if (read_preliminary_header(fd))
+	rc = read_preliminary_header(fd);
+	if (rc < 2)
 		goto rewind_out;
 
 	/* Detect scripts via shebang before ELF check */
@@ -1365,6 +1508,10 @@ uint32_t gather_elf(int fd, off_t size)
 		info |= HAS_SHEBANG;
 		goto rewind_out;
 	}
+
+	/* Make sure we have the full preliminary header */
+	if (rc < EI_NIDENT)
+		goto rewind_out;
 
 	/* Check ELF magic */
 	if (strncmp((char *)e_ident, ELFMAG, 4)) {
@@ -1482,7 +1629,7 @@ uint32_t gather_elf(int fd, off_t size)
 				if (ph_tbl[i].p_filesz > size)
 					goto err_out32;
 
-				Elf64_Dyn *dyn_tbl = malloc(ph_tbl[i].p_filesz);
+				Elf32_Dyn *dyn_tbl = malloc(ph_tbl[i].p_filesz);
 
 				if((unsigned int)lseek(fd, ph_tbl[i].p_offset,
 							SEEK_SET) !=
@@ -1491,7 +1638,7 @@ uint32_t gather_elf(int fd, off_t size)
 					goto err_out32;
 				}
 
-				num = ph_tbl[i].p_filesz / sizeof(Elf64_Dyn);
+				num = ph_tbl[i].p_filesz / sizeof(Elf32_Dyn);
 				if (num > 1000) {
 					free(dyn_tbl);
 					goto err_out32;
@@ -1688,4 +1835,3 @@ rewind_out:
 	rewind_fd(fd);
 	return info;
 }
-
