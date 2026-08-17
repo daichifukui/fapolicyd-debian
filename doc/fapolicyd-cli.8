@@ -5,6 +5,43 @@ fapolicyd-cli \- Fapolicyd CLI Tool
 \fBfapolicyd-cli\fP [\fIoptions\fP]
 .SH DESCRIPTION
 The fapolicyd command line utility performs maintenance and troubleshooting tasks for fapolicyd. It can ask the daemon to reload state, inspect the trust database, validate configuration, test filter decisions, and manage administrator-defined trust entries. Normally the daemon learns about package changes through integration such as the dnf plugin, but manual package installation or direct edits to trust files still require explicit administrator action.
+.SH PRIVILEGES
+The CLI checks command privilege requirements before accessing protected files
+or contacting the daemon. The following commands require root because they
+modify administrator-owned trust files or use daemon controls restricted to a
+privileged signal sender:
+.BR \-\-file ,
+.BR \-\-check-status ,
+.BR \-\-check-metrics ,
+.BR \-\-reset-metrics ,
+.BR \-\-timing-start ,
+and
+.BR \-\-timing-stop .
+.PP
+Commands that read the installed configuration, rules, or trust database, and
+commands that use the daemon update FIFO, accept either root or a caller in the
+group that owns
+.IR /etc/fapolicyd .
+These include
+.BR \-\-check-config ,
+.BR \-\-check-path ,
+.BR \-\-check-trustdb ,
+.BR \-\-check-watch_fs ,
+.BR \-\-check-ignore_mounts ,
+.BR \-\-list ,
+.BR \-\-dump-db ,
+.BR \-\-delete-db ,
+.BR \-\-update ,
+.BR \-\-reload-rules ,
+.BR \-\-compact-trustdb ,
+and
+.BR \-\-test-filter .
+Checking the active rules with
+.B \-\-check-rules
+has the same requirement. An unprivileged caller may still check an explicitly
+named readable rules file, classify a readable file with
+.BR \-\-ftype ,
+or display help.
 .SH OPTIONS
 .TP
 .B \-h, \-\-help
@@ -32,10 +69,15 @@ does not ask the daemon to reset runtime metric counters.
 .B \-\-check-metrics
 Dump the daemon's runtime metrics report from
 \fI/run/fapolicyd/fapolicyd.metrics\fP. The report starts with
-.B Last metrics reset
+.B Last metrics reset ,
+.B Config generation ,
+.B Ruleset generation ,
+.B Trust database generation ,
 and
-.B Ruleset generation
-headers so the counter window and active policy generation are explicit. It
+.B LMDB environment generation
+headers so the counter window, active decision configuration generation,
+active policy generation, trust content generation, and physical LMDB storage
+generation are explicit. It
 then prints decision outcome counters, subject and object cache effectiveness,
 rule hit counts, subject and object attribute lookup tables, and queue and
 defer activity. See
@@ -45,6 +87,18 @@ for the metrics report fields.
 .B \-\-check-trustdb
 Check the trustdb against the files on disk to look for mismatches that will cause problems at run time.
 .TP
+.B \-\-compact-trustdb
+Request controlled trust database LMDB compaction. The daemon refreshes backend
+snapshots, builds a replacement LMDB environment in a temporary directory,
+validates it, then briefly blocks new trust database readers, closes the live
+environment, and swaps in the replacement. The previous environment is kept or
+restored on failure. This command is intended for administrator maintenance
+when
+.BR fapolicyd-cli\ --check-status
+reports that trust database compaction is recommended; ordinary trust database
+updates should use
+.BR \-\-update .
+.TP
 .B \-\-check-watch_fs
 Check the mounted file systems against the watch_fs daemon config entry to determine if any file systems need to be added to the configuration.
 .TP
@@ -52,15 +106,34 @@ Check the mounted file systems against the watch_fs daemon config entry to deter
 Inspect the ignore_mounts list or the provided mount point for potentially
 executable content. The command verifies that each mount exists, confirms the
 presence of the \fBnoexec\fP option, and scans the directory tree for files
-matching the \fB%languages\fP macro. Any matches are reported and a summary per
-mount is displayed. A non-zero status is returned when suspicious files are
-found so automated workflows can gate changes.
+matching risk categories that fapolicyd cannot see on an ignored mount. The
+summary reports counts for executable regular files, ELF/shared objects,
+archives/JARs/ZIPs, bytecode caches, plugin/runtime directories, and files
+matching the \fB%languages\fP macro. A non-zero status is returned when risky
+entries are found so automated workflows can gate changes.
 .TP
 .B \-\-check-rules [path]
-Parse the rules file and validate its syntax without loading it into the daemon. If \fIpath\fP is omitted, the command checks the active rules file, using \fI/etc/fapolicyd/fapolicyd.rules\fP when present and \fI/etc/fapolicyd/compiled.rules\fP otherwise. A zero exit status means the file is valid.
+Parse the rules file with the daemon policy parser without loading it into the daemon. If \fIpath\fP is omitted, the command checks the active rules file, using \fI/etc/fapolicyd/fapolicyd.rules\fP when present and \fI/etc/fapolicyd/compiled.rules\fP otherwise. If both installed rules files exist, the command reports a path configuration error unless \fB\-\-lint\fP is also used. A zero exit status means the file is valid. Values with the explicit \fBglob:\fP prefix are accepted only for \fBexe\fP and \fBpath\fP, and the pattern after the prefix must be an absolute path. This command reports violations of those requirements, including patterns supplied through named sets. It does not expand valid patterns or simulate which concrete paths they match.
 .TP
 .B \-\-lint
 When used with \fB\-\-check-rules\fP, also emit policy-shape warnings for executable or programmatic content that can reach the default-allow path. The option may be placed before or after \fB\-\-check-rules\fP. A warning causes a non-zero exit status.
+.RS
+.P
+Examples:
+.nf
+fapolicyd-cli --check-rules --lint
+fapolicyd-cli --check-rules /tmp/proposed.rules --lint
+.fi
+.P
+Warnings include rule numbers and file-line locations where a specific rule is involved. For example:
+.nf
+Policy lint warning: executable events can fall through; no terminal broad execute deny found after rule 12 at /etc/fapolicyd/compiled.rules:13
+Policy lint hint: add a final "deny_audit perm=execute all : all" rule
+Policy lint warning: broad open allow rule 17 at /etc/fapolicyd/compiled.rules:18 appears before programmatic-content deny rule 18 at /etc/fapolicyd/compiled.rules:19
+.fi
+.P
+When both \fI/etc/fapolicyd/fapolicyd.rules\fP and \fI/etc/fapolicyd/compiled.rules\fP exist, linting warns that the old rules file shadows \fIcompiled.rules\fP and recommends removing or migrating the old file.
+.RE
 .TP
 .B \-\-reset-metrics
 Request the metrics to be reset. Runtime metric counters reset after a metrics
@@ -91,7 +164,8 @@ and starts collecting timing for subsequent fanotify decisions.
 .B \-\-timing-stop, \-\-timer-stop
 Stop a manual decision timing run and ask the daemon to write
 \fI/run/fapolicyd/fapolicyd.timing\fP. The command waits for that report and
-writes it to stdout. If timing is not armed, the report says so instead of
+writes it to stdout. If a timing report already exists, the command asks
+before replacing it. If timing is not armed, the report says so instead of
 printing timing data. See
 .BR fapolicyd.timing (5)
 for the report fields, including the
@@ -112,6 +186,15 @@ Dumps the trust db contents for inspection. This will print the original trust s
 .TP
 .B \-f, \-\-file  add|delete|update [path]
 Manage the file trust database.
+.PP
+The path is a command-line argument, not a rule-file value. Use the shell's
+quoting to pass a path containing a space, for example:
+.nf
+.B fapolicyd-cli --file add "/tmp/first last/"
+.B fapolicyd-cli --file delete "/tmp/first last/"
+.fi
+The CLI receives the unquoted path. A literal \fB%20\fP in a command-line path
+is not decoded to a space.
 .RS
 .TP 12
 .B add
@@ -136,6 +219,25 @@ Evaluate the filter configuration against the given path and emit a rule-by-rule
 .B \-t, \-\-ftype /path/to/file
 Prints the mime type of the file given. A full path must be specified. This command is intended to help get the ftype parameter of rules correct by seeing how fapolicyd will classify it. Fapolicyd may differ from the \fBfile\fP command.
 .TP
+.B \-T, \-\-ftype-ext /path/to/file
+Writes two NUL-terminated fields to standard output: the supplied path followed by the fapolicyd MIME type. Each invocation writes one path/MIME pair. This binary output is intended for scripts; use \fB\-\-ftype\fP for interactive, MIME-only output.
+.PP
+The following Bash example reads one or more path/MIME pairs safely:
+.RS
+.nf
+for file in "$@"; do
+        fapolicyd-cli --ftype-ext="$file"
+done |
+while IFS= read -r -d '' path &&
+      IFS= read -r -d '' mime
+do
+        printf 'path=%q mime=%q\\n' "$path" "$mime"
+done
+.fi
+.RE
+.PP
+A pathname component may contain every byte except NUL and slash, including spaces, tabs, newlines, quotes, backslashes, glob characters, leading hyphens, colons, and terminal control sequences. NUL field framing prevents those bytes from creating additional output records, but does not make them safe for shell evaluation or terminal display. Do not use command substitution, unquoted expansions, \fBeval\fP, or newline-delimited file lists for these values. Use quoted variables when passing paths to commands, and use \fBfind -print0\fP with the same NUL-aware read pattern when discovering paths. The Bash \fB%q\fP conversion in the example renders values safely for a terminal.
+.TP
 .B \-l, \-\-list
 Prints a listing of the fapolicyd rules file with a rule number to aid in troubleshooting or understanding of the debug messages.
 .TP
@@ -146,7 +248,7 @@ Notifies fapolicyd to perform an update of the trust database.
 Notifies fapolicyd to perform a reload of the rules.
 .TP
 .B \-\-verbose
-Enable additional output for commands that support it. At present this affects \fB\-\-check-ignore_mounts\fP by printing each file that does not pass inspection.
+Enable additional output for commands that support it. At present this affects \fB\-\-check-ignore_mounts\fP by printing each file or directory that matched a risk category, the category names, and the detected MIME type when available.
 .SH RETURN CODES
 The following exit status values are used for error reporting and scripting:
 .TP

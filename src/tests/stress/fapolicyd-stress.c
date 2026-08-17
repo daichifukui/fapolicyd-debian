@@ -10,6 +10,7 @@
  */
 
 #include "config.h"
+#include "gcc-attributes.h"
 #include "paths.h"
 #include <ctype.h>
 #include <errno.h>
@@ -29,22 +30,23 @@
 #include <time.h>
 #include <unistd.h>
 
-#define DEFAULT_ROOTS 4
-#define DEFAULT_FANOUT 1
-#define DEFAULT_DEPTH 0
-#define DEFAULT_ITERATIONS 100
-#define DEFAULT_SECONDS 0
-#define DEFAULT_HASH_MB 16
-#define DEFAULT_CHURN_FILES 2048
+#define DEFAULT_ROOTS 4U
+#define DEFAULT_FANOUT 1U
+#define DEFAULT_DEPTH 0U
+#define DEFAULT_ITERATIONS 100U
+#define DEFAULT_SECONDS 0U
+#define DEFAULT_HASH_MB 16U
+#define DEFAULT_CHURN_FILES 2048U
 #define GRACEFUL_STOP_NS 5000000000ULL
 #define TERM_STOP_NS 250000000ULL
 #define MAX_COMMANDS 64
 #define CAPTURE_LIMIT (1024 * 1024)
 #define HASH_BLOCK_SIZE 65536
-#define NORETURN __attribute__((noreturn))
-
 #ifndef STRESS_SCRIPT_DIR
 #define STRESS_SCRIPT_DIR "scripts"
+#endif
+#ifndef STRESS_CLI_PATH
+#error "STRESS_CLI_PATH must be set by the build system"
 #endif
 
 enum workload_type {
@@ -939,7 +941,7 @@ static void redirect_child_output(void)
  * @enoexec_ok: non-zero treats ENOEXEC as success.
  * Returns only on exec failure by exiting the child.
  */
-static NORETURN void child_exec(const char *path,
+static __noreturn void child_exec(const char *path,
 		char *const argv[], int enoexec_ok)
 {
 	redirect_child_output();
@@ -1243,7 +1245,7 @@ static void run_one_iteration(const struct stress_options *opts,
  * @shared: shared run state.
  * Returns only by exiting the leaf process.
  */
-static NORETURN void leaf_loop(const struct stress_options *opts,
+static __noreturn void leaf_loop(const struct stress_options *opts,
 		const struct stress_paths *paths, struct stress_shared *shared)
 {
 	struct leaf_stats stats = {0, 0};
@@ -1304,7 +1306,7 @@ static int wait_for_children(pid_t *children, unsigned int count)
  * @depth: remaining depth below this process.
  * Returns only by exiting the branch process.
  */
-static NORETURN void spawn_branch(
+static __noreturn void spawn_branch(
 		const struct stress_options *opts,
 		const struct stress_paths *paths, struct stress_shared *shared,
 		unsigned int depth)
@@ -1569,7 +1571,7 @@ static int run_capture(const char *path, char *const argv[],
 		dup2(pipefd[1], STDOUT_FILENO);
 		dup2(pipefd[1], STDERR_FILENO);
 		close(pipefd[1]);
-		execvp(path, argv);
+		execv(path, argv);
 		_exit(127);
 	}
 
@@ -1624,74 +1626,21 @@ static bool file_executable(const char *path)
 }
 
 /*
- * find_cli_from_exe - locate fapolicyd-cli relative to this helper.
- * @dst: destination path buffer.
- * Returns 0 when an executable candidate is found, 1 otherwise.
- */
-static int find_cli_from_exe(char *dst)
-{
-	char exe[PATH_MAX];
-	char *slash;
-	ssize_t len;
-
-	len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-	if (len < 0)
-		return 1;
-	exe[len] = 0;
-	slash = strrchr(exe, '/');
-	if (slash == NULL)
-		return 1;
-	*slash = 0;
-	if (snprintf(dst, PATH_MAX, "%s/../../fapolicyd-cli", exe) >=
-			PATH_MAX)
-		return 1;
-	return file_executable(dst) ? 0 : 1;
-}
-
-/*
- * find_cli - locate fapolicyd-cli for report collection.
+ * find_cli - select the configured fapolicyd-cli for report collection.
  * @opts: run options.
  * @dst: destination path buffer.
- * Returns 0 when an executable candidate is found, 1 otherwise.
+ * Returns 0 when the configured path is executable, 1 otherwise.
  */
 static int find_cli(const struct stress_options *opts, char *dst)
 {
-	const char *env = getenv("FAPOLICYD_CLI");
-	static const char * const candidates[] = {
-		"src/fapolicyd-cli",
-		"./fapolicyd-cli",
-		"../../fapolicyd-cli",
-		"/usr/sbin/fapolicyd-cli",
-		"/sbin/fapolicyd-cli",
-		"/usr/bin/fapolicyd-cli",
-		"/bin/fapolicyd-cli",
-		NULL
-	};
-	unsigned int idx;
+	const char *path = opts->cli_path ? opts->cli_path : STRESS_CLI_PATH;
 
-	if (opts->cli_path) {
-		if (!file_executable(opts->cli_path))
-			return 1;
-		snprintf(dst, PATH_MAX, "%s", opts->cli_path);
-		return 0;
-	}
+	if (!file_executable(path))
+		return 1;
+	if (snprintf(dst, PATH_MAX, "%s", path) >= PATH_MAX)
+		return 1;
 
-	if (env && file_executable(env)) {
-		snprintf(dst, PATH_MAX, "%s", env);
-		return 0;
-	}
-
-	if (find_cli_from_exe(dst) == 0)
-		return 0;
-
-	for (idx = 0; candidates[idx]; idx++) {
-		if (file_executable(candidates[idx])) {
-			snprintf(dst, PATH_MAX, "%s", candidates[idx]);
-			return 0;
-		}
-	}
-
-	return 1;
+	return 0;
 }
 
 /*
@@ -1774,6 +1723,40 @@ static int parse_word_line(const char *data, const char *name,
 		while (*pos && !isspace((unsigned char)*pos) &&
 		       idx + 1 < out_len)
 			out[idx++] = *pos++;
+		out[idx] = 0;
+		return idx ? 0 : 1;
+	}
+
+	return 1;
+}
+
+/*
+ * parse_text_line - parse all text after a "name: value" line.
+ * @data: report text.
+ * @name: metric name with trailing colon.
+ * @out: destination buffer.
+ * @out_len: destination buffer size.
+ * Returns 0 on success, 1 when not found or invalid.
+ */
+static int parse_text_line(const char *data, const char *name,
+		char *out, size_t out_len)
+{
+	size_t name_len = strlen(name);
+	const char *pos = data;
+	size_t idx = 0;
+
+	while ((pos = strstr(pos, name)) != NULL) {
+		if (pos != data && pos[-1] != '\n') {
+			pos += name_len;
+			continue;
+		}
+		pos += name_len;
+		while (*pos && isspace((unsigned char)*pos))
+			pos++;
+		while (*pos && *pos != '\n' && idx + 1 < out_len)
+			out[idx++] = *pos++;
+		while (idx > 0 && isspace((unsigned char)out[idx - 1]))
+			idx--;
 		out[idx] = 0;
 		return idx ? 0 : 1;
 	}
@@ -1975,7 +1958,7 @@ static void parse_daemon_metrics(const char *data,
 		       &metrics->subject_defer_max_depth);
 	parse_u64_line(data, "Subject defer fallbacks:",
 		       &metrics->subject_defer_fallbacks);
-	parse_word_line(data, "Subject defer oldest age:",
+	parse_text_line(data, "Subject defer oldest age:",
 			metrics->subject_defer_oldest_age,
 			sizeof(metrics->subject_defer_oldest_age));
 	parse_u64_line(data, "Early subject cache evictions:",
@@ -2281,9 +2264,9 @@ static void print_status_summary(const struct daemon_metrics *before,
 			   after->subject_defer_fallbacks);
 	printf("Subject defer oldest age: before=%s after=%s\n",
 	       before->subject_defer_oldest_age[0] ?
-			before->subject_defer_oldest_age : "0ns",
+			before->subject_defer_oldest_age : "0 ns",
 	       after->subject_defer_oldest_age[0] ?
-			after->subject_defer_oldest_age : "0ns");
+			after->subject_defer_oldest_age : "0 ns");
 	print_metric_delta("Early subject cache evictions",
 			   before->early_subject_evictions,
 			   after->early_subject_evictions);
@@ -2400,6 +2383,7 @@ int main(int argc, char **argv)
 	unsigned long long start_ns;
 	unsigned long long end_ns;
 	char cli_path[PATH_MAX] = "";
+	const char *expected_cli;
 	int cli_available = 0;
 	int arg_rc;
 	int rc = 0;
@@ -2448,9 +2432,12 @@ int main(int argc, char **argv)
 	memset(&after_status, 0, sizeof(after_status));
 	memset(&timing, 0, sizeof(timing));
 
+	expected_cli = opts.cli_path ? opts.cli_path : STRESS_CLI_PATH;
 	cli_available = find_cli(&opts, cli_path) == 0;
 	if (opts.collect_timing && !cli_available) {
-		fprintf(stderr, "--timing requires fapolicyd-cli\n");
+		fprintf(stderr,
+			"--timing requires fapolicyd-cli at expected path %s\n",
+			expected_cli);
 		rc = 1;
 		goto out;
 	}
@@ -2467,7 +2454,9 @@ int main(int argc, char **argv)
 		rc = 1;
 		goto out;
 	} else if (opts.collect_status && !cli_available)
-		fprintf(stderr, "fapolicyd-cli not found; daemon metrics disabled\n");
+		fprintf(stderr,
+			"fapolicyd-cli is not available at expected path %s; "
+			"daemon metrics disabled\n", expected_cli);
 
 	if (install_signal_handlers(shared)) {
 		fprintf(stderr, "failed to install signal handlers\n");

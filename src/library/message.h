@@ -73,7 +73,20 @@ static inline int message_rate_limit_allow(struct message_rate_limit *limit,
 }
 
 void set_message_mode(message_t mode, debug_message_t debug);
+
+int message_async_start(void);
+
+void message_async_stop(void);
+
 void msg(int priority, const char *fmt, ...)
+#ifdef __GNUC__
+	__attribute__ ((format (printf, 2, 3)));
+#else
+	;
+#endif
+
+/* best-effort, non-blocking - bypasses the async queue entirely */
+void msg_direct(int priority, const char *fmt, ...)
 #ifdef __GNUC__
 	__attribute__ ((format (printf, 2, 3)));
 #else

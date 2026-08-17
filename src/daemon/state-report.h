@@ -13,10 +13,12 @@
 #define STATE_REPORT_HEADER
 
 #include "conf.h"
+#include "database.h"
 #include "failure-action.h"
 #include <stdbool.h>
 #include <signal.h>
 #include <stdio.h>
+#include <time.h>
 
 enum state_report_reason {
 	STATE_REPORT_SIGNAL,
@@ -27,7 +29,11 @@ struct state_report_operating_mode {
 	bool permissive;
 	const char *integrity;
 	const char *reset_strategy;
+	unsigned int config_generation;
 	unsigned int ruleset_generation;
+	time_t config_effective_since;
+	time_t ruleset_effective_since;
+	database_generation_report_t trust_db;
 	const conf_t *config;
 };
 

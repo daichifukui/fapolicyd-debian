@@ -15,7 +15,8 @@ state report, written to
 answers whether the daemon is healthy and configured as expected.
 Each field is printed as a
 .I name: value
-line. Section headers end in a colon.
+line. Section headers end in a colon. Worker-specific drill-down fields are
+indented by two spaces under the related aggregate section.
 .SH HEADER
 .TP
 .B Last metrics reset
@@ -25,8 +26,30 @@ when metrics have not been reset since daemon start. Reset reports show the
 counter window that is about to be reset; later metrics reports show the new
 reset time.
 .TP
+.B Config generation
+The active decision configuration generation at report time. The counters may
+span earlier generations when configuration was reloaded after the last metrics
+reset.
+.TP
 .B Ruleset generation
 The active ruleset generation that the counters and rule hit table apply to.
+.TP
+.B Trust database generation
+The active trust database generation used by new decision reads at report time.
+This is a daemon-runtime generation that starts at 1 during startup. The
+counters may span earlier trust database generations when reloads occurred
+after the last metrics reset.
+.TP
+.B LMDB environment generation
+The active physical LMDB environment generation at report time. This increments
+only when fapolicyd closes the live environment and publishes a validated
+replacement environment for compaction or high-water reset. It complements the
+trust database generation: trust generations publish logical content inside an
+environment, while LMDB environment generations identify the storage file
+currently backing those logical generations.
+.TP
+.B Trust database entries
+The number of records in the active trust database generation at report time.
 .SH Decision outcomes
 .TP
 .B Allowed accesses
@@ -44,8 +67,38 @@ daemon used the default allow behavior. Detailed fallthrough dimensions are
 printed when this value is non-zero.
 .SH Inter-thread queue & defer activity
 .TP
+.B Inter-thread current queue depth
+The number of fanotify permission events currently waiting in internal worker
+queues.
+.TP
 .B Inter-thread max queue depth
-The highest internal event queue depth observed since the last metrics reset.
+The highest per-worker internal event queue depth observed since the last
+metrics reset.
+.TP
+.B Inter-thread queue full count
+The number of failed enqueue attempts across all worker queues since the last
+metrics reset.
+.TP
+.B Inter-thread oldest queued age
+The oldest currently queued event age across all worker queues.
+.TP
+.B Decision worker N current queue depth
+The number of fanotify permission events currently waiting in that worker's
+queue.
+.TP
+.B Decision worker N max queue depth
+The highest queue depth observed for that worker since the last metrics reset.
+.TP
+.B Decision worker N queue full count
+The number of failed enqueue attempts for that worker since the last metrics
+reset.
+.TP
+.B Decision worker N oldest queued age
+The age of the oldest event currently waiting in that worker's queue.
+The value is formatted with a human-readable unit such as
+.B ms
+or
+.BR s .
 .TP
 .B Subject deferred events
 The cumulative number of fanotify permission events deferred since the last
@@ -60,6 +113,26 @@ last metrics reset.
 The cumulative number of defer-array-full fallbacks since the last metrics
 reset. This field also appears in the state report because non-zero values are
 health indicators.
+.TP
+.B Decision worker N Subject deferred events
+The number of subject-slot deferrals owned by one decision worker since the
+last metrics reset.
+.TP
+.B Decision worker N Subject defer max depth
+The highest number of concurrently deferred subject events observed in one
+decision worker since the last metrics reset.
+.TP
+.B Decision worker N Subject defer fallbacks
+The number of defer-array-full fallbacks in one decision worker since the last
+metrics reset.
+.TP
+.B Decision worker N Subject defer current depth
+The number of subject events currently parked in one decision worker's defer
+array.
+.TP
+.B Decision worker N Subject defer oldest age
+The age of the oldest currently deferred event in one decision worker's defer
+array.
 .SH Subject cache effectiveness
 .TP
 .B Subject hits
@@ -90,6 +163,27 @@ the state report because non-zero values are health indicators.
 The number of BUILDING subject cache entries evicted because their startup
 state stayed incomplete past the bounded stale window. This field also appears
 in the state report because non-zero values are health indicators.
+.TP
+.B Decision worker N Subject hits
+The number of subject cache hits in one decision worker.
+.TP
+.B Decision worker N Subject misses
+The number of subject cache misses in one decision worker.
+.TP
+.B Decision worker N Subject collisions
+The number of subject cache collisions in one decision worker.
+.TP
+.B Decision worker N Subject evictions
+The number of subject cache evictions in one decision worker.
+.TP
+.B Decision worker N Early subject cache evictions
+The number of early subject cache evictions in one decision worker.
+.TP
+.B Decision worker N Subject BUILDING tracer evictions
+The number of traced BUILDING subject evictions in one decision worker.
+.TP
+.B Decision worker N Subject BUILDING stale evictions
+The number of stale BUILDING subject evictions in one decision worker.
 .SH Object cache effectiveness
 .TP
 .B Object hits
@@ -105,6 +199,31 @@ match the current event and therefore had to be evicted before reuse.
 .B Object evictions
 The number of object cache evictions and the eviction percentage relative to
 object cache hits.
+.TP
+.B Decision worker N Object hits
+The number of object cache hits in one decision worker.
+.TP
+.B Decision worker N Object misses
+The number of object cache misses in one decision worker.
+.TP
+.B Decision worker N Object collisions
+The number of object cache collisions in one decision worker.
+.TP
+.B Decision worker N Object evictions
+The number of object cache evictions in one decision worker.
+.SH Trust database lookups
+.TP
+.B Trust DB lookups
+The number of trust database lookup attempts since the last metrics reset.
+.TP
+.B Trust DB reader slots full
+The number of lookup attempts that could not open an LMDB read transaction
+because all LMDB reader slots were in use.
+.PP
+Trust database lookup latency is reported by
+.BR fapolicyd.timing (5)
+only while manual timing collection is armed, so normal metrics collection does
+not add per-lookup clock reads.
 .SH Rule hit counts
 .TP
 .B Hits/rule

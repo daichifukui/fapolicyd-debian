@@ -1,3 +1,12 @@
+/*
+ * avl.c - AVL tree helpers
+ * Copyright (c) 2019-22,2026 Red Hat Inc.
+ *
+ * This file contains code adapted from Netdata's AVL implementation and
+ * libavl. Those AVL routines are licensed under the GNU Lesser General
+ * Public License (LGPL). See the provenance note below.
+ */
+
 //#include "config.h"
 #include <stddef.h> // for NULL
 #include "avl.h"
@@ -295,7 +304,8 @@ avl_t *avl_remove(avl_tree_t *tree, avl_t *item) {
 // ---------------------------
 // traversing
 
-int avl_walker(avl_t *node, int (*callback)(void *entry, void *data), void *data) {
+static int avl_walker(avl_t *node, int (*callback)(void *entry, void *data),
+		      void *data) {
     int total = 0, ret = 0;
 
     if(node->avl_link[0]) {

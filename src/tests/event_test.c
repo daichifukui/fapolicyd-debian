@@ -9,6 +9,7 @@
 
 #include "attr-lookup-metrics.h"
 #include "event.h"
+#include "decision-context.h"
 #include "conf.h"
 #include "process.h"
 #include "object.h"
@@ -38,11 +39,9 @@
  * that seeds fanotify_event_metadata with the desired pid/fd pair.  Tests can
  * reuse init_caches() to size caches appropriately and the CHECK macro to
  * report deterministic failures.  Future scenarios to consider include
- * multi-object fanotify events, additional needs_flush interactions, or
+ * multi-object fanotify events, cross-context cache flush generations, or
  * validating that trust-database results propagate into the event fields.
  */
-
-extern atomic_bool needs_flush;
 
 struct proc_info *stat_proc_entry(pid_t pid);
 void clear_proc_info(struct proc_info *info);
@@ -350,6 +349,12 @@ unsigned int policy_get_syslog_proc_status_mask(void)
 	return 0;
 }
 
+/* Return zero for the combined policy proc-status field request. */
+unsigned int policy_get_proc_status_mask(void)
+{
+	return 0;
+}
+
 /*
  * Provide an inert implementation for read_proc_status() that always succeeds.
  */
@@ -540,6 +545,42 @@ static int check_object_metric(object_type_t type,
 	return 0;
 }
 
+/*
+ * check_attr_metric_report_line - verify aligned attribute metric output.
+ * @needle: expected report line.
+ * @code: test failure code.
+ * Return codes:
+ * 0 - report contains @needle.
+ * @code - report generation failed or @needle is absent.
+ */
+static int check_attr_metric_report_line(const char *needle, int code)
+{
+	char report_buf[2048];
+	FILE *report;
+	size_t used;
+
+	report = tmpfile();
+	if (report == NULL) {
+		fprintf(stderr, "[ERROR:%d] tmpfile failed\n", code);
+		return code;
+	}
+
+	attr_lookup_metrics_report(report, 0);
+	fflush(report);
+	rewind(report);
+	used = fread(report_buf, 1, sizeof(report_buf) - 1, report);
+	report_buf[used] = 0;
+	fclose(report);
+
+	if (strstr(report_buf, needle) == NULL) {
+		fprintf(stderr, "[ERROR:%d] missing metric line: %s\n",
+			code, needle);
+		return code;
+	}
+
+	return 0;
+}
+
 struct lmdb_record {
 	unsigned int tsource;
 	off_t size;
@@ -551,9 +592,11 @@ struct lmdb_record {
 static int parse_record(const char *record, struct lmdb_record *parsed)
 {
 	size_t expected_len;
+	trustdb_size_t stored_size;
 
-	if (sscanf(record, DATA_FORMAT_IN, &parsed->tsource, &parsed->size,
-		parsed->digest) != 3)
+	if (sscanf(record, DATA_FORMAT_IN, &parsed->tsource, &stored_size,
+		parsed->digest) != 3 ||
+	    trustdb_size_to_off_t(stored_size, &parsed->size))
 		return 1;
 
 	parsed->digest_len = strlen(parsed->digest);
@@ -578,7 +621,7 @@ static int test_rpm_accepts_sha512(void)
 		"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 	snprintf(record, sizeof(record), DATA_FORMAT, (unsigned int)SRC_RPM,
-		 (size_t)8192, sha512);
+		 UINT64_C(8192), sha512);
 	CHECK(parse_record(record, &parsed) == 0, 40,
 	      "[ERROR:40] parse failed for RPM SHA512 digest");
 	CHECK(parsed.alg == FILE_HASH_ALG_SHA512, 41,
@@ -597,7 +640,7 @@ static int test_filedb_rejects_sha512(void)
 		"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 
 	snprintf(record, sizeof(record), DATA_FORMAT, (unsigned int)SRC_FILE_DB,
-		 (size_t)4096, sha512);
+		 UINT64_C(4096), sha512);
 	CHECK(parse_record(record, &parsed) != 0, 50,
 	      "[ERROR:50] filedb SHA512 digest unexpectedly accepted");
 	return 0;
@@ -611,7 +654,7 @@ static int test_filedb_accepts_sha256(void)
 		"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
 	snprintf(record, sizeof(record), DATA_FORMAT, (unsigned int)SRC_FILE_DB,
-		 (size_t)1024, sha256);
+		 UINT64_C(1024), sha256);
 	CHECK(parse_record(record, &parsed) == 0, 60,
 	      "[ERROR:60] filedb SHA256 digest rejected");
 	CHECK(parsed.alg == FILE_HASH_ALG_SHA256, 61,
@@ -625,8 +668,59 @@ static int init_caches(unsigned int subj_size, unsigned int obj_size)
 
 	cfg.subj_cache_size = subj_size;
 	cfg.obj_cache_size = obj_size;
-	atomic_store_explicit(&needs_flush, false, memory_order_relaxed);
 	return init_event_system(&cfg);
+}
+
+/*
+ * test_attribute_replacement_preserves_count - verify subject/object array
+ * replacement keeps cnt as an occupied-slot count.
+ * Returns 0 on success, test error code otherwise.
+ */
+static int test_attribute_replacement_preserves_count(void)
+{
+	s_array subjects;
+	o_array objects;
+	subject_attr_t old_exe = { .type = EXE, .str = strdup("/old-exe") };
+	subject_attr_t new_exe = { .type = EXE, .str = strdup("/new-exe") };
+	object_attr_t old_path = { .type = PATH, .o = strdup("/old-path") };
+	object_attr_t new_path = { .type = PATH, .o = strdup("/new-path") };
+	subject_attr_t *cached_subject;
+	object_attr_t *cached_object;
+
+	CHECK(old_exe.str && new_exe.str && old_path.o && new_path.o, 130,
+	      "[ERROR:130] failed to allocate replacement attributes");
+	CHECK(subject_create(&subjects) == 0, 131,
+	      "[ERROR:131] failed to allocate subject array");
+	CHECK(object_create(&objects) == 0, 132,
+	      "[ERROR:132] failed to allocate object array");
+
+	CHECK(subject_add(&subjects, &old_exe) == 0, 133,
+	      "[ERROR:133] failed to add original subject attribute");
+	CHECK(subject_add(&subjects, &new_exe) == 0, 134,
+	      "[ERROR:134] failed to replace subject attribute");
+	CHECK(subjects.cnt == 1, 135,
+	      "[ERROR:135] subject replacement changed slot count");
+	cached_subject = subject_access(&subjects, EXE);
+	CHECK(cached_subject != NULL, 136,
+	      "[ERROR:136] replacement subject attribute missing");
+	CHECK(strcmp(cached_subject->str, "/new-exe") == 0, 137,
+	      "[ERROR:137] replacement subject attribute not cached");
+
+	CHECK(object_add(&objects, &old_path) == 0, 138,
+	      "[ERROR:138] failed to add original object attribute");
+	CHECK(object_add(&objects, &new_path) == 0, 139,
+	      "[ERROR:139] failed to replace object attribute");
+	CHECK(objects.cnt == 1, 140,
+	      "[ERROR:140] object replacement changed slot count");
+	cached_object = object_access(&objects, PATH);
+	CHECK(cached_object != NULL, 141,
+	      "[ERROR:141] replacement object attribute missing");
+	CHECK(strcmp(cached_object->o, "/new-path") == 0, 142,
+	      "[ERROR:142] replacement object attribute not cached");
+
+	subject_clear(&subjects);
+	object_clear(&objects);
+	return 0;
 }
 
 /*
@@ -695,6 +789,16 @@ static int test_attr_lookup_metrics(void)
 	rc = check_object_metric(FTYPE, &expected, 115);
 	if (rc)
 		return rc;
+	rc = check_attr_metric_report_line(
+		"Subject attr: pid       requests=1"
+		"          lookups=0\n", 118);
+	if (rc)
+		return rc;
+	rc = check_attr_metric_report_line(
+		"Object attr:  path      requests=3"
+		"          lookups=1\n", 119);
+	if (rc)
+		return rc;
 
 	reset_attr_lookup_metrics();
 	expected = (struct metric_expectation){ 0, 0 };
@@ -761,6 +865,34 @@ static int reset_cache_report_counters(void)
 	do_cache_reports_reset(report, 1);
 	fclose(report);
 	return 0;
+}
+
+/*
+ * cache_report_contains - check whether do_cache_reports() emits text.
+ * @needle: text expected in the cache report.
+ * Returns 1 when found, 0 otherwise.
+ */
+static int cache_report_contains(const char *needle)
+{
+	FILE *report;
+	char buf[4096];
+	size_t used;
+
+	if (needle == NULL)
+		return 0;
+
+	report = tmpfile();
+	if (report == NULL)
+		return 0;
+
+	do_cache_reports(report);
+	fflush(report);
+	rewind(report);
+	used = fread(buf, 1, sizeof(buf) - 1, report);
+	buf[used] = 0;
+	fclose(report);
+
+	return strstr(buf, needle) != NULL;
 }
 
 /*
@@ -963,15 +1095,16 @@ static int test_traced_building_occupant_eviction(void)
 }
 
 /*
- * Verify that needs_flush triggers an object cache flush so the next lookup
+ * Verify that a flush generation resets the object cache so the next lookup
  * allocates a fresh entry.
  */
-static int test_needs_flush_resets_object_cache(void)
+static int test_flush_generation_resets_object_cache(void)
 {
 	struct fanotify_event_metadata meta = { 0 };
 	event_t first = { 0 };
 	event_t second = { 0 };
 	unsigned long object_hits = 0, object_misses = 0;
+	unsigned long generation;
 
 	CHECK(init_caches(4, 1) == 0, 30,
 	      "[ERROR:30] init_event_system failed");
@@ -983,12 +1116,12 @@ static int test_needs_flush_resets_object_cache(void)
 	      "[ERROR:31] first new_event failed");
 	CHECK(first.o != NULL, 32, "[ERROR:32] object missing");
 
-	atomic_store_explicit(&needs_flush, true, memory_order_relaxed);
+	generation = object_cache_flush_generation_snapshot();
+	CHECK(request_object_cache_flush() == generation + 1, 34,
+	      "[ERROR:34] flush generation did not advance");
 	meta.mask = FAN_OPEN_PERM;
 	CHECK(new_event(&meta, &second) == 0, 33,
 	      "[ERROR:33] second new_event failed");
-	CHECK(!atomic_load_explicit(&needs_flush, memory_order_relaxed), 34,
-	      "[ERROR:34] needs_flush not cleared");
 	CHECK(second.s == first.s, 35,
 	      "[ERROR:35] subject cache should reuse same entry");
 	CHECK(read_object_cache_metric("hits", &object_hits) == 0, 36,
@@ -999,6 +1132,83 @@ static int test_needs_flush_resets_object_cache(void)
 	      "[ERROR:38] object cache flush should reset hit counter");
 	CHECK(object_misses == 1, 39,
 	      "[ERROR:39] object cache flush should force a cache miss");
+
+	destroy_event_system();
+	return 0;
+}
+
+/*
+ * Verify that one trust DB update flushes every registered worker cache.
+ */
+static int test_flush_generation_reaches_all_contexts(void)
+{
+	conf_t cfg = { 0 };
+	struct decision_context *ctx0, *ctx1;
+	struct fanotify_event_metadata meta = { 0 };
+	event_t event = { 0 };
+	unsigned long object_hits = 0, object_misses = 0;
+
+	cfg.subj_cache_size = 4;
+	cfg.obj_cache_size = 1;
+	CHECK(init_event_system(&cfg) == 0, 150,
+	      "[ERROR:150] init_event_system failed");
+	ctx0 = decision_context_current();
+	decision_context_set_worker_id(ctx0, 0);
+	ctx1 = decision_context_create(&cfg);
+	CHECK(ctx1 != NULL, 151,
+	      "[ERROR:151] second decision context allocation failed");
+	decision_context_set_worker_id(ctx1, 1);
+
+	meta.mask = FAN_OPEN_EXEC_PERM;
+	meta.fd = 40;
+	meta.pid = 400;
+	decision_context_set_current(ctx0);
+	CHECK(new_event(&meta, &event) == 0, 152,
+	      "[ERROR:152] first context prime failed");
+	decision_context_set_current(ctx1);
+	CHECK(new_event(&meta, &event) == 0, 153,
+	      "[ERROR:153] second context prime failed");
+	CHECK(reset_cache_report_counters() == 0, 154,
+	      "[ERROR:154] failed resetting cache counters");
+
+	request_object_cache_flush();
+	meta.mask = FAN_OPEN_PERM;
+	decision_context_set_current(ctx0);
+	CHECK(new_event(&meta, &event) == 0, 155,
+	      "[ERROR:155] first context post-flush event failed");
+	decision_context_set_current(ctx1);
+	CHECK(new_event(&meta, &event) == 0, 156,
+	      "[ERROR:156] second context post-flush event failed");
+
+	CHECK(read_object_cache_metric("hits", &object_hits) == 0, 157,
+	      "[ERROR:157] failed reading object cache hits");
+	CHECK(read_object_cache_metric("misses", &object_misses) == 0, 158,
+	      "[ERROR:158] failed reading object cache misses");
+	CHECK(object_hits == 0, 159,
+	      "[ERROR:159] one worker reused stale object cache");
+	CHECK(object_misses == 2, 160,
+	      "[ERROR:160] both worker caches were not refreshed");
+
+	destroy_event_system();
+	return 0;
+}
+
+/*
+ * Verify that cache reports retain aggregate counters and add worker detail.
+ */
+static int test_cache_worker_report(void)
+{
+	CHECK(init_caches(2, 2) == 0, 120,
+	      "[ERROR:120] init_event_system failed");
+
+	CHECK(cache_report_contains("Subject hits:"), 121,
+	      "[ERROR:121] aggregate subject counters missing");
+	CHECK(cache_report_contains("Per-worker cache effectiveness:"), 122,
+	      "[ERROR:122] per-worker cache section missing");
+	CHECK(cache_report_contains("  Decision worker 0 Subject hits:"), 123,
+	      "[ERROR:123] worker subject counters missing");
+	CHECK(cache_report_contains("  Decision worker 0 Object hits:"), 124,
+	      "[ERROR:124] worker object counters missing");
 
 	destroy_event_system();
 	return 0;
@@ -1018,6 +1228,10 @@ int main(void)
 		return rc;
 
 	rc = test_filedb_accepts_sha256();
+	if (rc)
+		return rc;
+
+	rc = test_attribute_replacement_preserves_count();
 	if (rc)
 		return rc;
 
@@ -1041,7 +1255,15 @@ int main(void)
 	if (rc)
 		return rc;
 
-	rc = test_needs_flush_resets_object_cache();
+	rc = test_flush_generation_resets_object_cache();
+	if (rc)
+		return rc;
+
+	rc = test_flush_generation_reaches_all_contexts();
+	if (rc)
+		return rc;
+
+	rc = test_cache_worker_report();
 	if (rc)
 		return rc;
 

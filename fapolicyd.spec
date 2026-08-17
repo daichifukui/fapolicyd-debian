@@ -9,7 +9,7 @@
 
 Summary: Application Whitelisting Daemon
 Name: fapolicyd
-Version: 1.5
+Version: 2.0
 Release: 1%{?dist}
 License: GPL-3.0-or-later
 URL: http://people.redhat.com/sgrubb/fapolicyd
@@ -186,7 +186,7 @@ install -m0644 -D fapolicyd.sysusers.conf %{buildroot}%{_sysusersdir}/fapolicyd.
   [ $default_changed -eq 0 ] && rm -rf %{_sysconfdir}/%{name}/%{name}.rules %{_sysconfdir}/%{name}/rules.d/* || : \
 
 %check
-make check
+make check VERBOSE=yes
 
 %pre
 %if 0%{?rhel} && 0%{?rhel} <= 9
@@ -253,14 +253,18 @@ fi
 %attr(755,root,root) %{_sbindir}/%{name}
 %attr(755,root,root) %{_sbindir}/%{name}-cli
 %attr(755,root,root) %{_sbindir}/%{name}-perf-test
-%attr(755,root,root) %{_bindir}/%{name}-rpm-loader
+%attr(755,root,root) %{_libexecdir}/%{name}-rpm-loader
 %attr(755,root,root) %{_sbindir}/fagenrules
 %attr(644,root,root) %{_mandir}/man8/*
 %attr(644,root,root) %{_mandir}/man5/*
 %ghost %attr(440,%{name},%{name}) %verify(not md5 size mtime) %{_localstatedir}/log/%{name}-access.log
 %attr(770,root,%{name}) %dir %{_localstatedir}/lib/%{name}
 %attr(770,root,%{name}) %dir /run/%{name}
+%ghost %attr(600,root,root) %verify(not md5 size mtime) /run/%{name}/%{name}.pid
 %ghost %attr(660,root,%{name}) /run/%{name}/%{name}.fifo
+%ghost %attr(640,%{name},%{name}) %verify(not md5 size mtime) /run/%{name}/%{name}.state
+%ghost %attr(640,%{name},%{name}) %verify(not md5 size mtime) /run/%{name}/%{name}.metrics
+%ghost %attr(640,%{name},%{name}) %verify(not md5 size mtime) /run/%{name}/%{name}.timing
 %ghost %attr(660,%{name},%{name}) %verify(not md5 size mtime) %{_localstatedir}/lib/%{name}/data.mdb
 %ghost %attr(660,%{name},%{name}) %verify(not md5 size mtime) %{_localstatedir}/lib/%{name}/lock.mdb
 %if 0%{?fedora} || 0%{?rhel} > 9
@@ -288,5 +292,5 @@ fi
 %endif
 
 %changelog
-* Wed May 20 2026 Petr Lautrbach <lautrbach@redhat.com> - 1.5-1
+* Sun Jun 14 2026 Petr Lautrbach <lautrbach@redhat.com> - 2.0-1
 - New release

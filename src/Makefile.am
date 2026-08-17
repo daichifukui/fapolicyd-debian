@@ -11,10 +11,11 @@ sbin_PROGRAMS = fapolicyd fapolicyd-cli
 if WITH_PERF_TEST
 sbin_PROGRAMS += fapolicyd-perf-test
 endif
+libexec_PROGRAMS =
 
 lib_LTLIBRARIES= libfapolicyd.la
 
-fapolicyd_CFLAGS = -std=gnu11 -fPIE -DPIE -pthread -g -W -Wall -Wshadow -Wundef -Wno-unused-result -Wno-unused-parameter -D_GNU_SOURCE
+fapolicyd_CFLAGS = -std=gnu11 -fPIE -DPIE -pthread -g -W -Wall -Wshadow -Wundef -Wno-unused-result -Wno-unused-parameter -D_GNU_SOURCE -DLIBEXECDIR='"$(libexecdir)"'
 fapolicyd_LDFLAGS = -pie -Wl,-z,relro -Wl,-z,now  -static
 fapolicyd_LDADD = libfapolicyd.la
 
@@ -40,8 +41,15 @@ libfapolicyd_la_SOURCES = \
 	library/conf.h \
 	library/database.c \
 	library/database.h \
+	library/database-internal.h \
+	library/database-update.c \
 	library/daemon-config.c \
 	library/daemon-config.h \
+	library/decision-config.c \
+	library/decision-config.h \
+	library/decision-context.h \
+	library/decision-defer.c \
+	library/decision-defer.h \
 	library/decision-event.h \
 	library/decision-timing.c \
 	library/decision-timing.h \
@@ -98,12 +106,11 @@ if WITH_RPM
 libfapolicyd_la_SOURCES += \
 	library/rpm-backend.c
 
-bin_PROGRAMS = fapolicyd-rpm-loader
+libexec_PROGRAMS += fapolicyd-rpm-loader
 
 fapolicyd_rpm_loader_SOURCES = \
 	handler/fapolicyd-rpm-loader.c
 
-fapolicyd_CFLAGS += -DBINARYDIR='"$(bindir)"'
 fapolicyd_rpm_loader_CFLAGS = $(fapolicyd_CFLAGS)
 fapolicyd_rpm_loader_LDFLAGS = $(fapolicyd_LDFLAGS)
 fapolicyd_rpm_loader_LDADD = libfapolicyd.la
@@ -112,6 +119,12 @@ endif
 if WITH_DEB
 libfapolicyd_la_SOURCES += library/deb-backend.c
 libfapolicyd_la_LIBADD = -ldpkg -lmd
+libexec_PROGRAMS += fapolicyd-deb-loader
+fapolicyd_deb_loader_SOURCES = \
+	handler/fapolicyd-deb-loader.c
+fapolicyd_deb_loader_CFLAGS = $(fapolicyd_CFLAGS)
+fapolicyd_deb_loader_LDFLAGS = $(fapolicyd_LDFLAGS)
+fapolicyd_deb_loader_LDADD = libfapolicyd.la
 fapolicyd_CFLAGS += -DLIBDPKG_VOLATILE_API
 LIBS += -ldpkg -lmd
 endif
@@ -126,19 +139,25 @@ libfapolicyd_la_CFLAGS = $(fapolicyd_CFLAGS)
 libfapolicyd_la_LDFLAGS = $(fapolicyd_LDFLAGS) -lpthread
 
 fapolicyd_SOURCES = \
-	daemon/decision-defer.c \
-	daemon/decision-defer.h \
 	daemon/fanotify-fs-error.c \
 	daemon/fanotify-fs-error.h \
 	daemon/fapolicyd.c \
+	daemon/decision-worker.c \
+	daemon/decision-worker.h \
 	daemon/mounts.c \
 	daemon/mounts.h \
 	daemon/notify.c \
 	daemon/notify.h \
 	daemon/state-report.c \
-	daemon/state-report.h
+	daemon/state-report.h \
+	daemon/systemd-notify.c \
+	daemon/systemd-notify.h \
+	daemon/worker-health.c \
+	daemon/worker-health.h
 
 fapolicyd_cli_SOURCES = \
+	cli/cli-privilege.c \
+	cli/cli-privilege.h \
 	cli/fapolicyd-cli.c \
 	cli/file-cli.c \
 	cli/file-cli.h \

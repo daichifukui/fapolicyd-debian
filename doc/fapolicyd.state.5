@@ -14,7 +14,8 @@ attribute lookup tables, and queue/defer activity are reported in
 .IR /run/fapolicyd/fapolicyd.metrics .
 Each field is printed as a
 .I name: value
-line. Section headers end in a colon.
+line. Section headers end in a colon. Worker-specific health and queue
+drill-down fields are indented by two spaces under the related section.
 .SH STATE REPORT
 .SS Operating mode
 .TP
@@ -36,6 +37,32 @@ resets timer-generated metrics reports, and
 allows privileged signal-generated reset requests such as
 .BR fapolicyd-cli\ --reset-metrics .
 .TP
+.B Config generation
+The immutable decision configuration generation currently published by the
+daemon. Each successful reload publishes a new generation for decision-used
+fields such as permissive mode and integrity mode, so one decision does not
+mix values from different reloads.
+.TP
+.B Ruleset generation
+The current in-memory ruleset generation. This value increments each time a
+fully validated ruleset is published by the daemon.
+.TP
+.B Trust database generation
+The currently published trust database generation used by new decision reads.
+This is a daemon-runtime generation that starts at 1 during startup. The
+effective-since timestamp is the time the generation was published.
+.TP
+.B LMDB environment generation
+The physical LMDB environment generation currently opened by the daemon. This
+starts at 1 during startup and increments when fapolicyd publishes a rebuilt
+LMDB environment during controlled compaction. A trust database generation is a
+logical content epoch inside an environment; an LMDB environment generation is
+the storage epoch containing the LMDB page map, free list, and high-water
+state.
+.TP
+.B Trust database entries
+The number of records in the currently published trust database generation.
+.TP
 .B Timing collection mode
 The configured timing collection control mode.
 .TP
@@ -51,10 +78,6 @@ when timing has not been started.
 The wall-clock time of the last successful timing stop request, or
 .B never
 when timing has not been stopped.
-.TP
-.B Ruleset generation
-The current in-memory ruleset generation. This value increments each time a
-fully validated ruleset is published by the daemon.
 .SS Headline activity
 .TP
 .B Allowed accesses
@@ -66,27 +89,102 @@ decisions are still counted as denials even though the daemon permits kernel
 access.
 .SS Resource configuration
 .TP
+.B Daemon PID
+The process ID of the daemon process that wrote the report.
+.TP
 .B CPU cores
 The number of online processor cores reported by the system.
 .TP
-.B q_size
-The configured size of the internal event queue.
+.B decision_threads
+The configured decision worker count from
+.BR fapolicyd.conf .
 .TP
-.B Subject defer array size
-The number of preallocated entries available for subject-slot deferral.
+.B Per worker q_size
+The configured size of each decision worker's internal event queue.
 .TP
-.B Subject cache size
-The configured number of entries in the subject cache.
+.B Per worker Subject defer array size
+The number of preallocated entries available in each decision worker's
+subject-slot defer array.
 .TP
-.B Object cache size
-The configured number of entries in the object cache.
+.B Per worker Subject cache size
+The configured number of entries in each decision worker's subject cache.
+.TP
+.B Per worker Object cache size
+The configured number of entries in each decision worker's object cache.
 .TP
 .B Trust database max pages
-The configured maximum LMDB page count for the trust database.
+The current maximum LMDB map page count for the trust database environment.
+This reflects the map size currently opened by the daemon, including any
+automatic resize applied for reload headroom.
+.TP
+.B Trust database max readers
+The configured LMDB reader-slot limit. This is sized for
+.B decision_threads
+plus maintenance readers.
 .SS Resource utilization
 .TP
 .B Trust database pages in use
-The number and percentage of LMDB pages currently used by the trust database.
+The number and percentage of LMDB pages currently used by the active trust
+database contents. This is the active named-database footprint, not the LMDB
+environment high-water mark.
+.TP
+.B Trust database allocated high-water pages
+The number and percentage of LMDB map pages that have been allocated in the
+environment. This follows LMDB's file high-water mark and can be higher than
+the active trust database footprint after drop/rebuild reloads, because LMDB
+cannot reuse pages until transactions and freelist metadata allow it. When
+.B db_max_size
+is set to
+.B auto ,
+fapolicyd uses this value as reload-headroom pressure while active pages show
+the steady-state trust database size.
+.TP
+.B Retired trust database generations
+The number of old trust generations waiting for readers to drain before their
+named databases can be reclaimed.
+.TP
+.B Oldest retired trust database generation age
+The age in seconds of the oldest retired trust generation still waiting for
+safe reclamation.
+.TP
+.B Max trust database generation reclaim delay
+The longest observed delay in seconds between retiring an old trust generation
+and reclaiming its named database.
+.TP
+.B Trust database resize recommended
+Whether the current LMDB sizing state suggests increasing a manually configured
+.B db_max_size .
+This field is printed only when
+.B db_max_size
+is a numeric value. It is omitted when
+.B db_max_size
+is set to
+.B auto
+because auto mode grows the map itself before rebuilds.
+.TP
+.B Trust database resize reason
+Short explanation for the manual resize recommendation.
+.TP
+.B Trust database resize target
+The recommended minimum
+.B db_max_size
+in MiB. This field is printed only when manual resize is recommended.
+.TP
+.B Trust database compaction recommended
+Whether the current LMDB sizing state suggests running controlled trust
+database compaction. Compaction is recommended when the allocated LMDB
+high-water mark is much larger than the active trust database footprint and no
+retired trust generations are pinned.
+.TP
+.B Trust database compaction reason
+Short explanation for the recommendation. If retired generations are pinned,
+the recommendation is
+.B no
+because readers must drain before the environment can be safely replaced.
+.TP
+.B Trust database compaction target
+The current map-size target in MiB for a compact rebuilt environment. This
+field is printed when compaction is recommended.
 .TP
 .B Subject slots in use
 The number and percentage of subject cache slots currently occupied.
@@ -155,6 +253,37 @@ the most recent error notification.
 The number of failed or short writes when sending fanotify permission responses
 back to the kernel.
 .TP
+.B Decision worker N health
+Compact health line for one decision worker. It includes a derived
+.BR state ,
+heartbeat age, and current event age. The state is
+.BR idle ,
+.BR busy ,
+or
+.BR stalled .
+An idle worker reports
+.BR current_event=idle .
+Queue depth and oldest queued event age are reported by the per-worker queue
+entries that follow.
+.TP
+.B Decision worker N current queue depth
+The number of fanotify permission events currently waiting in that worker's
+queue.
+.TP
+.B Decision worker N max queue depth
+The highest queue depth observed for that worker since the last metrics reset.
+.TP
+.B Decision worker N queue full count
+The number of failed enqueue attempts for that worker since the last metrics
+reset.
+.TP
+.B Decision worker N oldest queued age
+The age of the oldest event currently waiting in that worker's queue.
+The value is formatted with a human-readable unit such as
+.B ms
+or
+.BR s .
+.TP
 .B Subject defer fallbacks
 The number of times the defer array was full and fapolicyd fell back to the
 historical subject cache eviction behavior.
@@ -184,7 +313,7 @@ Number of times the internal userspace event queue was full.
 .B Failure action kernel_queue_overflow (observe)
 Number of kernel fanotify queue overflow events.
 .TP
-.B Failure action worker_stall (observe)
+.B Failure action worker_stall (terminate)
 Number of decision worker stall detections.
 .TP
 .B Failure action rule_reload_failure (observe)
@@ -209,7 +338,16 @@ monitoring.
 .SH NOTES
 .B Allowed accesses ,
 .B Denied accesses ,
+.B Config generation ,
 .B Ruleset generation ,
+.B Trust database generation ,
+.B LMDB environment generation ,
+.B Trust database entries ,
+.B Decision worker N health ,
+.B Decision worker N current queue depth ,
+.B Decision worker N max queue depth ,
+.B Decision worker N queue full count ,
+.B Decision worker N oldest queued age ,
 .B Subject defer fallbacks ,
 .B Early subject cache evictions ,
 .B Subject BUILDING tracer evictions ,
@@ -217,7 +355,7 @@ and
 .B Subject BUILDING stale evictions
 intentionally appear in both state and metrics reports. In the state report
 they provide health and activity context; in the metrics report they describe
-the current counter window.
+the current report context and counter window.
 .PP
 Metrics resets affect counters in the metrics report. Static configuration,
 current utilization snapshots, watched mounts, and health indicators are not

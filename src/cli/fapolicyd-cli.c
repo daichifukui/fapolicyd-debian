@@ -51,6 +51,7 @@
 #include "fapolicyd-backend.h"
 #include "string-util.h"
 #include "daemon-config.h"
+#include "decision-config.h"
 #include "gcc-attributes.h"
 #include "message.h"
 #include "llist.h"
@@ -61,6 +62,7 @@
 #include "file.h"
 #include "ignore-mounts.h"
 #include "rule-lint.h"
+#include "cli-privilege.h"
 
 bool verbose = false;
 static bool lint_rules = false;
@@ -82,8 +84,9 @@ static const char *usage =
 "--check-status        Dump daemon health and configuration state\n"
 "--check-metrics       Dump daemon runtime counters and cache metrics\n"
 "--check-trustdb       Check the trustdb against files on disk for problems\n"
+"--compact-trustdb     Rebuild and compact the daemon trustdb LMDB environment\n"
 "--check-watch_fs      Check watch_fs against currently mounted file systems\n"
-"--check-ignore_mounts [path] Scan ignored mounts for executable content\n"
+"--check-ignore_mounts [path] Scan ignored mounts for risky content\n"
 "--check-rules [path]  Validate rules file syntax without loading\n"
 "--lint                Enable policy lint warnings with --check-rules\n"
 "--reset-metrics       Dump metrics and reset counters when daemon allows it\n"
@@ -97,6 +100,7 @@ static const char *usage =
 "-f, --file cmd path   Manage the file trust database\n"
 "-h, --help            Prints this help message\n"
 "-t, --ftype file-path Prints out the mime type of a file\n"
+"-T, --ftype-ext file-path Emit NUL-delimited path and mime type\n"
 "-l, --list            Prints a list of the daemon's rules with numbers\n"
 "-r, --reload-rules    Notifies fapolicyd to perform reload of rules\n"
 "-y, --yes             Do not prompt before a manual metrics reset\n"
@@ -118,6 +122,7 @@ static struct option long_opts[] =
 	{"check-status",0, NULL,  4 },
 	{"check-path",  0, NULL,  5 },
 	{"check-metrics",0, NULL, 14 },
+	{"compact-trustdb", 0, NULL, 15 },
 	{"check-rules",  2, NULL, 9 },
 	{"lint",	0, NULL, 10 },
 	{"reset-metrics", 0, NULL, 11 },
@@ -131,6 +136,7 @@ static struct option long_opts[] =
 	{"file",	1, NULL, 'f'},
 	{"help",	0, NULL, 'h'},
 	{"ftype",	1, NULL, 't'},
+	{"ftype-ext",	1, NULL, 'T'},
 	{"list",	0, NULL, 'l'},
 	{"update",	0, NULL, 'u'},
 	{"reload-rules",	0, NULL, 'r'},
@@ -146,11 +152,12 @@ conf_t config;				// Library needs this
 
 static void reset_config(void)
 {
+	decision_config_destroy();
 	free_daemon_config(&config);
 	memset(&config, 0, sizeof(config));
 }
 
-typedef enum _reload_code { DB, RULES} reload_code;
+typedef enum _reload_code { DB, RULES, COMPACT } reload_code;
 
 static char *get_line(FILE *f)
 {
@@ -176,7 +183,6 @@ static int do_delete_db(void)
 	return CLI_EXIT_SUCCESS;
 }
 
-
 // This function opens the trust db and iterates over the entries.
 // It returns CLI_EXIT_SUCCESS on success and CLI_EXIT_DB_ERROR on failure
 static int verify_file(const char *path, off_t size, const char *sha,
@@ -190,6 +196,7 @@ static int do_dump_db(void)
 	MDB_stat status;
 	MDB_cursor *cursor;
 	MDB_val key, val;
+	char active_name[TRUST_DB_GENERATION_NAME_SIZE];
 
 	rc = mdb_env_create(&env);
 	if (rc) {
@@ -197,8 +204,19 @@ static int do_dump_db(void)
 							mdb_strerror(rc));
 		return CLI_EXIT_DB_ERROR;
 	}
-	mdb_env_set_maxdbs(env, 2);
-	rc = mdb_env_open(env, DB_DIR, MDB_RDONLY|MDB_NOLOCK, 0660);
+	rc = mdb_env_set_maxdbs(env, 128);
+	if (rc) {
+		fprintf(stderr, "mdb_env_set_maxdbs failed, error %d %s\n", rc,
+				mdb_strerror(rc));
+		exit_rc = CLI_EXIT_DB_ERROR;
+		goto env_close;
+	}
+	/*
+	 * Dumping walks the live database while the daemon may reload trust DB
+	 * generations, so this read-only transaction must enter LMDB's reader
+	 * table instead of bypassing locking.
+	 */
+	rc = mdb_env_open(env, DB_DIR, MDB_RDONLY, 0660);
 	if (rc) {
 		fprintf(stderr, "mdb_env_open failed, error %d %s\n", rc,
 							mdb_strerror(rc));
@@ -223,31 +241,58 @@ static int do_dump_db(void)
 		exit_rc = CLI_EXIT_DB_ERROR;
 		goto env_close;
 	}
-	rc = mdb_dbi_open(txn, DB_NAME, MDB_DUPSORT, &dbi);
+	/*
+	 * The daemon publishes trust DB generations as named databases and
+	 * records the active name in metadata. Older databases did not have this
+	 * metadata, so fall back to DB_NAME for compatibility.
+	 */
+	rc = database_read_active_name(txn, active_name, sizeof(active_name));
+	if (rc) {
+		fprintf(stderr, "trust metadata read failed, error %d %s\n",
+							rc, mdb_strerror(rc));
+		exit_rc = CLI_EXIT_DB_ERROR;
+		goto txn_abort;
+	}
+	rc = mdb_dbi_open(txn, active_name, MDB_DUPSORT, &dbi);
 	if (rc) {
 		fprintf(stderr, "mdb_open failed, error %d %s\n", rc,
 							mdb_strerror(rc));
 		exit_rc = CLI_EXIT_DB_ERROR;
 		goto txn_abort;
 	}
+	rc = mdb_stat(txn, dbi, &status);
+	if (rc) {
+		fprintf(stderr, "mdb_stat failed, error %d %s\n", rc,
+							mdb_strerror(rc));
+		exit_rc = CLI_EXIT_DB_ERROR;
+		goto dbi_close;
+	}
+	if (status.ms_entries == 0) {
+		printf("Trust database is empty\n");
+		goto dbi_close;
+	}
 	rc = mdb_cursor_open(txn, dbi, &cursor);
 	if (rc) {
 		fprintf(stderr, "mdb_cursor_open failed, error %d %s\n", rc,
 							mdb_strerror(rc));
 		exit_rc = CLI_EXIT_DB_ERROR;
-		goto txn_abort;
+		goto dbi_close;
 	}
 	rc = mdb_cursor_get(cursor, &key, &val, MDB_FIRST);
 	if (rc) {
+		if (rc == MDB_NOTFOUND) {
+			printf("Trust database is empty\n");
+			goto cursor_close;
+		}
 		fprintf(stderr, "mdb_cursor_get failed, error %d %s\n", rc,
 							mdb_strerror(rc));
 		exit_rc = CLI_EXIT_DB_ERROR;
-		goto txn_abort;
+		goto cursor_close;
 	}
 	do {
 		char *path = NULL, *data = NULL, sha[FILE_DIGEST_STRING_MAX];
 		unsigned int tsource;
-		size_t size;
+		trustdb_size_t size;
 		const char *source;
 
 		path = malloc(key.mv_size + 1);
@@ -268,7 +313,7 @@ static int do_dump_db(void)
 			goto next_record;
 
 		source = lookup_tsource(tsource);
-		printf("%s %s %zu %s\n", source, path, size, sha);
+		printf("%s %s %" PRIu64 " %s\n", source, path, size, sha);
 
 next_record:
 		free(data);
@@ -281,7 +326,9 @@ next_record:
 
 	if (rc != MDB_NOTFOUND)
 		exit_rc = CLI_EXIT_DB_ERROR;
+cursor_close:
 	mdb_cursor_close(cursor);
+dbi_close:
 	mdb_close(env, dbi);
 txn_abort:
 	mdb_txn_abort(txn);
@@ -425,7 +472,7 @@ static int do_manage_files(int argc, char * const argv[])
 }
 
 
-static int do_ftype(const char *path)
+static int do_ftype(const char *path, bool print_path)
 {
 	int fd;
 	const char *ptr = NULL;
@@ -460,7 +507,14 @@ static int do_ftype(const char *path)
 	file_close();
 	close(fd);
 
-	if (ptr)
+	if (print_path) {
+		/* Keep pathname bytes from creating synthetic output records. */
+		fputs(path, stdout);
+		fputc('\0', stdout);
+		fputs(ptr ? ptr : "unknown", stdout);
+		fputc('\0', stdout);
+	}
+	else if (ptr)
 		printf("%s\n", ptr);
 	else
 		printf("unknown\n");
@@ -496,7 +550,7 @@ static int do_list(void)
 	while ((buf = get_line(f))) {
 		char *str = buf;
 		while (*str) {
-			if (!isblank(*str))
+			if (!isblank((unsigned char)*str))
 				break;
 			str++;
 		}
@@ -523,6 +577,25 @@ static int do_reload(int code)
 {
 	int fd = -1;
 	struct stat s;
+	char command;
+	char str[2];
+	ssize_t ret;
+
+	switch (code) {
+	case DB:
+		command = RELOAD_TRUSTDB_COMMAND;
+		break;
+	case RULES:
+		command = RELOAD_RULES_COMMAND;
+		break;
+	case COMPACT:
+		command = COMPACT_TRUSTDB_COMMAND;
+		break;
+	default:
+		return CLI_EXIT_INTERNAL;
+	}
+	str[0] = command;
+	str[1] = '\n';
 
 	fd = open(fifo_path, O_WRONLY);
 	if (fd == -1) {
@@ -554,19 +627,17 @@ static int do_reload(int code)
 		}
 	}
 
-	ssize_t ret = 0;
-	char str[32] = {0};
+	do {
+		ret = write(fd, str, sizeof(str));
+	} while (ret == -1 && errno == EINTR);
 
-	if (code == DB) {
-		snprintf(str, 32, "%c\n", RELOAD_TRUSTDB_COMMAND);
-		ret = write(fd, "1\n", strlen(str));
-	} else if (code == RULES) {
-		snprintf(str, 32, "%c\n", RELOAD_RULES_COMMAND);
-		ret = write(fd, "3\n", strlen(str));
-	}
-
-	if (ret == -1) {
-		fprintf(stderr,"Write: %s -> %s\n", fifo_path, strerror(errno));
+	if (ret != (ssize_t)sizeof(str)) {
+		if (ret < 0)
+			fprintf(stderr, "Write: %s -> %s\n", fifo_path,
+				strerror(errno));
+		else
+			fprintf(stderr, "Write: %s -> short write (%zd of %zu bytes)\n",
+				fifo_path, ret, sizeof(str));
 		close(fd);
 		return CLI_EXIT_DAEMON_IPC;
 	}
@@ -632,7 +703,7 @@ static int check_watch_fs(void)
 {
 	char buf[PATH_MAX * 2], device[1025], point[4097];
 	char type[32], mntops[128];
-	int fs_req, fs_passno, fd, found = 0, alloc_err = 0;
+	int fs_req, fs_passno, fd, found = 0, alloc_err = 0, read_err = 0;
 	list_t fs, mnt;
 	char *ptr, *saved, *tmp;
 
@@ -687,7 +758,15 @@ static int check_watch_fs(void)
 	// Build the list of mount point types
 	list_init(&mnt);
 	do {
-		if (fd_fgets_r(st, buf, sizeof(buf), fd)) {
+		int read_rc = fd_fgets_r(st, buf, sizeof(buf), fd);
+
+		/* A read error does not initialize buf or mark the state at EOF. */
+		if (read_rc < 0) {
+			fprintf(stderr, "Unable to read mounts\n");
+			read_err = 1;
+			break;
+		}
+		if (read_rc > 0) {
 			sscanf(buf, "%1024s %4096s %31s %127s %d %d\n",
 			       device,point, type, mntops, &fs_req, &fs_passno);
 			// Some file systems are not watchable
@@ -715,6 +794,10 @@ static int check_watch_fs(void)
 
 			// Remove the file system so that we get 1 report
 			char *tmpfs = strdup(lptr->index);
+			if (tmpfs == NULL) {
+				alloc_err = 1;
+				break;
+			}
 			while (list_remove(&mnt, tmpfs))
                                 ;
 			free(tmpfs);
@@ -729,11 +812,12 @@ static int check_watch_fs(void)
 	reset_config();
 	list_empty(&fs);
 	list_empty(&mnt);
-	if (found == 0)
-		printf("Nothing appears missing\n");
-
+	if (read_err)
+		return CLI_EXIT_IO;
 	if (alloc_err)
 		return CLI_EXIT_INTERNAL;
+	if (found == 0)
+		printf("Nothing appears missing\n");
 	return CLI_EXIT_SUCCESS;
 }
 
@@ -801,7 +885,8 @@ static int verify_file(const char *path, off_t size, const char *sha,
 
 static int check_trustdb(void)
 {
-	int found = 0;
+	int verification_failed = 0, exit_rc = CLI_EXIT_SUCCESS;
+	unsigned long unverifiable = 0;
 
 	set_message_mode(MSG_STDERR, DBG_NO);
 	reset_config();
@@ -810,38 +895,76 @@ static int check_trustdb(void)
 		return CLI_EXIT_PATH_CONFIG;
 	}
 	set_message_mode(MSG_QUIET, DBG_NO);
+	if (decision_config_publish(&config)) {
+		set_message_mode(MSG_STDERR, DBG_NO);
+		fprintf(stderr, "Unable to publish decision configuration\n");
+		reset_config();
+		return CLI_EXIT_INTERNAL;
+	}
 	int rc = walk_database_start(&config);
 	reset_config();
+	if (rc == WALK_DATABASE_EMPTY)
+		return CLI_EXIT_SUCCESS;
 	if (rc)
 		return CLI_EXIT_DB_ERROR;
 
 	do {
 		unsigned int tsource;
+		trustdb_size_t stored_size;
 		off_t size;
 		char sha[FILE_DIGEST_STRING_MAX];
-		char path[448];
 		char data[TRUSTDB_DATA_BUFSZ];
+		char *path;
 
 		// Get the entry and format it for use.
 		walkdb_entry_t *entry = walk_database_get_entry();
-		snprintf(path, sizeof(path), "%.*s", (int) entry->path.mv_size,
-			(char *) entry->path.mv_data);
+		if (entry->path_is_hashed) {
+			/* A SHA-512 key is not evidence that its record miscompares. */
+			unverifiable++;
+			continue;
+		}
+
+		path = malloc(entry->path.mv_size + 1);
+		if (path == NULL) {
+			fprintf(stderr, "Out of memory while verifying trust database\n");
+			exit_rc = CLI_EXIT_INTERNAL;
+			break;
+		}
+		memcpy(path, entry->path.mv_data, entry->path.mv_size);
+		path[entry->path.mv_size] = '\0';
 		snprintf(data, sizeof(data), "%.*s", (int) entry->data.mv_size,
 			(char *) entry->data.mv_data);
-		if (sscanf(data, DATA_FORMAT_IN, &tsource, &size, sha) != 3) {
+		if (sscanf(data, DATA_FORMAT_IN, &tsource, &stored_size, sha) != 3 ||
+		    trustdb_size_to_off_t(stored_size, &size)) {
 			fprintf(stderr, "%s data entry is corrupted\n", path);
+			verification_failed = 1;
+			free(path);
 			continue;
 		}
 		if (verify_file(path, size, sha, tsource))
-			found = 1;
-	} while (walk_database_next());
+			verification_failed = 1;
+		free(path);
+	} while ((rc = walk_database_next()) == WALK_DATABASE_NEXT);
 
 	walk_database_finish();
 
-	if (found == 0)
+	if (rc == WALK_DATABASE_NEXT_ERROR)
+		exit_rc = CLI_EXIT_DB_ERROR;
+	if (unverifiable) {
+		fprintf(stderr,
+			"Warning: %lu hashed trust database %s could not be "
+			"verified: the original %s %s unavailable\n",
+			unverifiable, unverifiable == 1 ? "entry" : "entries",
+			unverifiable == 1 ? "path" : "paths",
+			unverifiable == 1 ? "is" : "are");
+	}
+	if (verification_failed && exit_rc == CLI_EXIT_SUCCESS)
+		exit_rc = CLI_EXIT_GENERIC;
+	if (!verification_failed && unverifiable == 0 &&
+	    exit_rc == CLI_EXIT_SUCCESS)
 		puts("No problems found");
 
-	return CLI_EXIT_SUCCESS;
+	return exit_rc;
 }
 
 static int is_link(const char *path)
@@ -860,34 +983,52 @@ static int is_link(const char *path)
 
 // Check that the file is in the trust db
 static int path_found = 0;
+static int path_scan_error = 0;
 static int check_file(const char *fpath,
 		const struct stat *sb,
-		int typeflag_unused __attribute__ ((unused)),
+		int typeflag,
 		struct FTW *s_unused __attribute__ ((unused)))
 {
 	int ret = FTW_CONTINUE;
+	struct file_info info = { 0 };
+	struct stat opened;
+	int fd;
 
-	if (S_ISREG(sb->st_mode) == 0)
+	/* nftw() leaves sb undefined for FTW_NS entries. */
+	if (typeflag == FTW_NS || typeflag == FTW_DNR) {
+		fprintf(stderr, "Unable to inspect %s during PATH scan\n", fpath);
+		path_scan_error = 1;
+		return ret;
+	}
+	if (typeflag != FTW_F || S_ISREG(sb->st_mode) == 0)
 		return ret;
 
-	int fd = open(fpath, O_RDONLY|O_CLOEXEC);
-	if (fd >= 0) {
-		struct file_info info;
-		info.size = sb->st_size;
-
-		if (check_trust_database(fpath, &info, fd) != 1) {
-			path_found = 1;
-			fprintf(stderr, "%s is not trusted\n", fpath);
-		}
-
-		close(fd);
+	fd = open_verified_regular_file(fpath, sb, &opened);
+	if (fd < 0) {
+		fprintf(stderr, "Unable to safely open %s (%s)\n", fpath,
+			strerror(errno));
+		path_scan_error = 1;
+		return ret;
 	}
+
+	info.device = opened.st_dev;
+	info.inode = opened.st_ino;
+	info.mode = opened.st_mode;
+	info.size = opened.st_size;
+	info.time = opened.st_mtim;
+	if (check_trust_database_readonly(fpath, &info, fd) != 1) {
+		path_found = 1;
+		fprintf(stderr, "%s is not trusted\n", fpath);
+	}
+
+	close(fd);
 	return ret;
 }
 
 static int check_path(void)
 {
 	char *ptr, *saved;
+	int link, walk_rc;
 	const char *env_path = getenv("PATH");
 	if (env_path == NULL) {
 		puts("PATH not found");
@@ -901,24 +1042,54 @@ static int check_path(void)
 		return CLI_EXIT_PATH_CONFIG;
 	}
 	set_message_mode(MSG_QUIET, DBG_NO);
-	init_database(&config);
+	if (decision_config_publish(&config)) {
+		set_message_mode(MSG_STDERR, DBG_NO);
+		fprintf(stderr, "Unable to publish decision configuration\n");
+		reset_config();
+		return CLI_EXIT_INTERNAL;
+	}
+	int rc = database_readonly_lookup_start();
+	if (rc) {
+		set_message_mode(MSG_STDERR, DBG_NO);
+		fprintf(stderr, "Cannot initialize trust database (%d)\n", rc);
+		reset_config();
+		return CLI_EXIT_DB_ERROR;
+	}
+	path_found = 0;
+	path_scan_error = 0;
 	char *path = strdup(env_path);
+	if (path == NULL) {
+		fprintf(stderr, "Out of memory while reading PATH\n");
+		database_readonly_lookup_finish();
+		reset_config();
+		return CLI_EXIT_INTERNAL;
+	}
 	ptr = strtok_r(path, ":", &saved);
 	while (ptr) {
-		if (is_link(ptr))
+		link = is_link(ptr);
+		if (link) {
+			if (link < 0)
+				path_scan_error = 1;
 			goto next;
+		}
 
-		nftw(ptr, check_file, 1024, FTW_PHYS);
+		walk_rc = nftw(ptr, check_file, 1024, FTW_PHYS);
+		if (walk_rc) {
+			fprintf(stderr, "Unable to scan %s (%s)\n", ptr,
+				strerror(errno));
+			path_scan_error = 1;
+		}
 next:
 		ptr = strtok_r(NULL, ":", &saved);
 	}
-	stop = 1; // Need this to terminate update thread
 	free(path);
-	close_database();
+	database_readonly_lookup_finish();
 	reset_config();
 
-	if (path_found == 0)
+	if (path_found == 0 && path_scan_error == 0)
 		puts("No problems found");
+	if (path_scan_error)
+		return CLI_EXIT_IO;
 
 	return CLI_EXIT_SUCCESS;
 }
@@ -938,6 +1109,55 @@ static int confirm_metric_reset(void)
 		return 0;
 
 	return answer[0] == 'y' || answer[0] == 'Y';
+}
+
+/*
+ * confirm_timing_report_overwrite - ask before replacing a timing report.
+ * Returns 1 when the caller confirms, 0 otherwise.
+ */
+static int confirm_timing_report_overwrite(void)
+{
+	char answer[8];
+
+	fprintf(stderr,
+		"Existing timing report %s may contain a long diagnostic run.\n",
+		TIMING_REPORT);
+	fprintf(stderr, "Overwrite it with this stop request? [y/N] ");
+	fflush(stderr);
+	if (fgets(answer, sizeof(answer), stdin) == NULL)
+		return 0;
+
+	return answer[0] == 'y' || answer[0] == 'Y';
+}
+
+/*
+ * prepare_timing_report_overwrite - protect an existing timing report.
+ * Returns a CLI_EXIT_* value.
+ */
+static int prepare_timing_report_overwrite(void)
+{
+	struct stat st;
+
+	if (stat(TIMING_REPORT, &st)) {
+		if (errno == ENOENT)
+			return CLI_EXIT_SUCCESS;
+		fprintf(stderr, "Cannot stat %s: %s\n", TIMING_REPORT,
+			strerror(errno));
+		return CLI_EXIT_IO;
+	}
+
+	if (!confirm_timing_report_overwrite()) {
+		fprintf(stderr, "Leaving existing timing report unchanged\n");
+		return CLI_EXIT_NOOP;
+	}
+
+	if (unlink(TIMING_REPORT) && errno != ENOENT) {
+		fprintf(stderr, "Cannot remove %s: %s\n", TIMING_REPORT,
+			strerror(errno));
+		return CLI_EXIT_IO;
+	}
+
+	return CLI_EXIT_SUCCESS;
 }
 
 /*
@@ -1049,8 +1269,10 @@ static int get_daemon_pid(unsigned int *pid, char *reason, size_t reason_len)
 	pidfd = open(pidfile, O_RDONLY);
 	if (pidfd >= 0) {
 		char pid_buf[16];
+		int read_rc;
 
-		if (fd_fgets_r(st, pid_buf, sizeof(pid_buf), pidfd)) {
+		read_rc = fd_fgets_r(st, pid_buf, sizeof(pid_buf), pidfd);
+		if (read_rc > 0) {
 			char exe_buf[64];
 
 			errno = 0;
@@ -1075,7 +1297,10 @@ static int get_daemon_pid(unsigned int *pid, char *reason, size_t reason_len)
 			fd_fgets_destroy(st);
 			return 0;
 		}
-		snprintf(reason, reason_len, "unreadable pid file");
+		if (read_rc < 0)
+			snprintf(reason, reason_len, "can't read pid file");
+		else
+			snprintf(reason, reason_len, "unreadable pid file");
 	} else
 		snprintf(reason, reason_len, "no pid file");
 
@@ -1119,12 +1344,23 @@ retry:
 	}
 
 	fd_fgets_clear_r(st);
-	do {
+	for (;;) {
 		char buf[80];
+		int read_rc;
 
-		if (fd_fgets_r(st, buf, sizeof(buf), rpt_fd))
+		read_rc = fd_fgets_r(st, buf, sizeof(buf), rpt_fd);
+		/* fd_fgets_r() leaves buf and EOF unchanged on read errors. */
+		if (read_rc < 0) {
+			*reason = "failed reading report";
+			close(rpt_fd);
+			fd_fgets_destroy(st);
+			return 1;
+		}
+		if (read_rc > 0)
 			write(1, buf, strlen(buf));
-	} while (!fd_fgets_eof_r(st));
+		if (fd_fgets_eof_r(st))
+			break;
+	}
 
 	close(rpt_fd);
 	fd_fgets_destroy(st);
@@ -1147,8 +1383,12 @@ static int do_timing_control(report_intent_t intent)
 		return CLI_EXIT_DAEMON_IPC;
 	}
 
-	if (intent == REPORT_INTENT_TIMING_STOP)
-		unlink(TIMING_REPORT);
+	if (intent == REPORT_INTENT_TIMING_STOP) {
+		int rc = prepare_timing_report_overwrite();
+
+		if (rc != CLI_EXIT_SUCCESS)
+			return rc;
+	}
 
 	if (send_timing_signal(pid, intent, signal_reason,
 			       sizeof(signal_reason))) {
@@ -1239,29 +1479,15 @@ static int do_test_filter(const char *path)
 }
 #endif
 
-int main(int argc, char * const argv[])
+/*
+ * run_cli_command - execute the requested CLI command.
+ * @arg_count: number of sanitized arguments.
+ * @args: sanitized argument vector.
+ * Returns a CLI_EXIT_* status code.
+ */
+static int run_cli_command(int arg_count, char **args)
 {
 	int opt, option_index, rc = CLI_EXIT_GENERIC;
-	int orig_argc = argc, arg_count = 0;
-	char *args[orig_argc+1];
-
-	for (int i = 0; i < orig_argc; i++) {
-		if (strcmp(argv[i], "--verbose") == 0) {
-			verbose = true;
-			continue;
-		}
-		if (strcmp(argv[i], "--lint") == 0) {
-			lint_rules = true;
-			continue;
-		}
-		if (strcmp(argv[i], "--yes") == 0 ||
-		    strcmp(argv[i], "-y") == 0) {
-			assume_yes = true;
-			continue;
-		}
-		args[arg_count++] = argv[i];
-	}
-	args[arg_count] = NULL;
 
 	if (arg_count == 1) {
 		fprintf(stderr, "Too few arguments\n\n");
@@ -1273,7 +1499,7 @@ int main(int argc, char * const argv[])
 
 	/* Run getopt_long on the sanitized copy so command parsing behaves
 	 * exactly as before --verbose was introduced. */
-	opt = getopt_long(arg_count, (char * const *)args, "Ddf:ht:lury",
+	opt = getopt_long(arg_count, (char * const *)args, "Ddf:ht:T:lury",
 				 long_opts, &option_index);
 
 	if (assume_yes && opt != 11)
@@ -1285,6 +1511,8 @@ int main(int argc, char * const argv[])
 			goto args_err;
 		if (arg_count > 2)
 			goto args_err;
+		if (cli_require_privilege(CLI_PRIVILEGE_ROOT_OR_GROUP))
+			return CLI_EXIT_IO;
 		rc = do_delete_db();
 		break;
 	case 'D':
@@ -1292,6 +1520,8 @@ int main(int argc, char * const argv[])
 			goto args_err;
 		if (arg_count > 2)
 			goto args_err;
+		if (cli_require_privilege(CLI_PRIVILEGE_ROOT_OR_GROUP))
+			return CLI_EXIT_IO;
 		rc = do_dump_db();
 		break;
 	case 'f':
@@ -1299,6 +1529,8 @@ int main(int argc, char * const argv[])
 			goto args_err;
 		if (arg_count > 7)
 			goto args_err;
+		if (cli_require_privilege(CLI_PRIVILEGE_ROOT))
+			return CLI_EXIT_IO;
 		// fapolicyd-cli, -f, | operation, path ...
 		// skip the first two args
 		rc = do_manage_files(arg_count-2, args+2);
@@ -1310,17 +1542,20 @@ int main(int argc, char * const argv[])
 		rc = CLI_EXIT_SUCCESS;
 		break;
 	case 't':
+	case 'T':
 		if (lint_rules)
 			goto args_err;
 		if (arg_count > 3)
 			goto args_err;
-		rc = do_ftype(optarg);
+		rc = do_ftype(optarg, opt == 'T');
 		break;
 	case 'l':
 		if (lint_rules)
 			goto args_err;
 		if (arg_count > 2)
 			goto args_err;
+		if (cli_require_privilege(CLI_PRIVILEGE_ROOT_OR_GROUP))
+			return CLI_EXIT_IO;
 		rc = do_list();
 		break;
 	case 'u':
@@ -1328,6 +1563,8 @@ int main(int argc, char * const argv[])
 			goto args_err;
 		if (arg_count > 2)
 			goto args_err;
+		if (cli_require_privilege(CLI_PRIVILEGE_ROOT_OR_GROUP))
+			return CLI_EXIT_IO;
 		rc = do_reload(DB);
 		break;
 	case 'r':
@@ -1335,6 +1572,8 @@ int main(int argc, char * const argv[])
 			goto args_err;
 		if (arg_count > 2)
 			goto args_err;
+		if (cli_require_privilege(CLI_PRIVILEGE_ROOT_OR_GROUP))
+			return CLI_EXIT_IO;
 		rc = do_reload(RULES);
 		break;
 
@@ -1345,6 +1584,8 @@ int main(int argc, char * const argv[])
 			goto args_err;
 		if (arg_count > 2)
 			goto args_err;
+		if (cli_require_privilege(CLI_PRIVILEGE_ROOT_OR_GROUP))
+			return CLI_EXIT_IO;
 		set_message_mode(MSG_STDERR, DBG_YES);
 		reset_config();
 		if (load_daemon_config(&config)) {
@@ -1362,6 +1603,8 @@ int main(int argc, char * const argv[])
 			goto args_err;
 		if (arg_count > 2)
 			goto args_err;
+		if (cli_require_privilege(CLI_PRIVILEGE_ROOT_OR_GROUP))
+			return CLI_EXIT_IO;
 		return check_watch_fs();
 		break;
 	case 3: // --check-trustdb
@@ -1369,6 +1612,8 @@ int main(int argc, char * const argv[])
 			goto args_err;
 		if (arg_count > 2)
 			goto args_err;
+		if (cli_require_privilege(CLI_PRIVILEGE_ROOT_OR_GROUP))
+			return CLI_EXIT_IO;
 		return check_trustdb();
 		break;
 	case 4: // --check-status
@@ -1376,6 +1621,8 @@ int main(int argc, char * const argv[])
 			goto args_err;
 		if (arg_count > 2)
 			goto args_err;
+		if (cli_require_privilege(CLI_PRIVILEGE_ROOT))
+			return CLI_EXIT_IO;
 		return do_status_report(REPORT_INTENT_STATUS, 0);
 		break;
 	case 5: // --check-path
@@ -1383,6 +1630,8 @@ int main(int argc, char * const argv[])
 			goto args_err;
 		if (arg_count > 2)
 			goto args_err;
+		if (cli_require_privilege(CLI_PRIVILEGE_ROOT_OR_GROUP))
+			return CLI_EXIT_IO;
 		return check_path();
 		break;
 
@@ -1391,7 +1640,19 @@ int main(int argc, char * const argv[])
 			goto args_err;
 		if (arg_count > 2)
 			goto args_err;
+		if (cli_require_privilege(CLI_PRIVILEGE_ROOT))
+			return CLI_EXIT_IO;
 		return do_status_report(REPORT_INTENT_METRICS, 0);
+		break;
+
+	case 15: // --compact-trustdb
+		if (lint_rules)
+			goto args_err;
+		if (arg_count > 2)
+			goto args_err;
+		if (cli_require_privilege(CLI_PRIVILEGE_ROOT_OR_GROUP))
+			return CLI_EXIT_IO;
+		return do_reload(COMPACT);
 		break;
 
 	case 7: { // --check-ignore_mounts
@@ -1404,6 +1665,8 @@ int main(int argc, char * const argv[])
 			override = args[optind++];
 		if (optind < arg_count)
 			goto args_err;
+		if (cli_require_privilege(CLI_PRIVILEGE_ROOT_OR_GROUP))
+			return CLI_EXIT_IO;
 		return check_ignore_mounts(override);
 		}
 		break;
@@ -1416,6 +1679,10 @@ int main(int argc, char * const argv[])
 			path = args[optind++];
 		if (optind < arg_count)
 			goto args_err;
+		if ((path == NULL || !strcmp(path, OLD_RULES_FILE) ||
+		     !strcmp(path, RULES_FILE)) &&
+		    cli_require_privilege(CLI_PRIVILEGE_ROOT_OR_GROUP))
+			return CLI_EXIT_IO;
 		return check_rules_file(path, lint_rules);
 		}
 		break;
@@ -1428,6 +1695,8 @@ int main(int argc, char * const argv[])
 			goto args_err;
 		if (arg_count > 2)
 			goto args_err;
+		if (cli_require_privilege(CLI_PRIVILEGE_ROOT))
+			return CLI_EXIT_IO;
 		return do_status_report(REPORT_INTENT_RESET_METRICS, 1);
 
 	case 12: // --timing-start
@@ -1435,6 +1704,8 @@ int main(int argc, char * const argv[])
 			goto args_err;
 		if (arg_count > 2)
 			goto args_err;
+		if (cli_require_privilege(CLI_PRIVILEGE_ROOT))
+			return CLI_EXIT_IO;
 		return do_timing_control(REPORT_INTENT_TIMING_ARM);
 
 	case 13: // --timing-stop
@@ -1442,6 +1713,8 @@ int main(int argc, char * const argv[])
 			goto args_err;
 		if (arg_count > 2)
 			goto args_err;
+		if (cli_require_privilege(CLI_PRIVILEGE_ROOT))
+			return CLI_EXIT_IO;
 		return do_timing_control(REPORT_INTENT_TIMING_STOP);
 
 	case 'y':
@@ -1453,6 +1726,8 @@ int main(int argc, char * const argv[])
 			goto args_err;
 		if (arg_count > 3)
 			goto args_err;
+		if (cli_require_privilege(CLI_PRIVILEGE_ROOT_OR_GROUP))
+			return CLI_EXIT_IO;
 		return do_test_filter(optarg);
 		}
 		break;
@@ -1467,4 +1742,39 @@ args_err:
 	fprintf(stderr, "Too many arguments\n\n");
 	fprintf(stderr, "%s", usage);
 	return CLI_EXIT_USAGE;
+}
+
+int main(int argc, char * const argv[])
+{
+	int arg_count = 0;
+	char **args;
+	int rc;
+
+	args = calloc(argc + 1, sizeof(*args));
+	if (args == NULL) {
+		fprintf(stderr, "Cannot allocate argument list\n");
+		return CLI_EXIT_GENERIC;
+	}
+
+	for (int i = 0; i < argc; i++) {
+		if (strcmp(argv[i], "--verbose") == 0) {
+			verbose = true;
+			continue;
+		}
+		if (strcmp(argv[i], "--lint") == 0) {
+			lint_rules = true;
+			continue;
+		}
+		if (strcmp(argv[i], "--yes") == 0 ||
+		    strcmp(argv[i], "-y") == 0) {
+			assume_yes = true;
+			continue;
+		}
+		args[arg_count++] = argv[i];
+	}
+	args[arg_count] = NULL;
+
+	rc = run_cli_command(arg_count, args);
+	free(args);
+	return rc;
 }

@@ -35,7 +35,7 @@ The subject is the process that is performing actions on system resources. The f
 This matches against any subject. When used, this must be the only subject in the rule.
 .TP
 .B auid
-This is the login uid that the audit system assigns users when they log in to the system. Daemons have a value of -1. The given value may be numeric or the account name.
+This is the login uid that the audit system assigns users when they log in to the system. When the audit login uid is unset, as is common for system daemons and kernel threads, the kernel value is -1 and fapolicyd reports it as 4294967295. The auid attribute is unsigned, so rules must use \fBauid=4294967295\fR; \fBauid=-1\fR is invalid. The given value may otherwise be numeric or the account name.
 .TP
 .B uid
 This is the user id that the program is running under. The given value may be numeric or the account name.
@@ -59,7 +59,13 @@ This is a boolean describing whether it is required for the subject to be in the
 This is the shortened command name. When an interpreter starts a program, it usually renames the program to the script rather than the interpreter.
 .TP
 .B exe
-This is the full path to the executable. Globbing is not supported. You may also use the special keyword \fBuntrusted\fP to match on the subject not being listed in the rpm database.
+This is the full path to the executable. Values are exact paths unless they use
+the explicit
+.B glob:
+pattern prefix. See
+.B PATH GLOBBING
+below. You may also use the special keyword \fBuntrusted\fP to match on the
+subject not being listed in the rpm database.
 .TP
 .B dir
 If you wish to match a directory, then use this by giving the full path to the directory. Its recommended to end with the / to ensure it matches a directory. There are 3 keywords that \fIdir\fP supports: \fBexecdirs\fP, \fBsystemdirs\fP, \fBuntrusted\fP.
@@ -83,7 +89,13 @@ The \fIsystemdirs\fP option will match against the same list as \fIexecdirs\fP b
 .B untrusted
 The \fIuntrusted\fP option will look up the current executable's full path in the rpm database to see if the executable is known to the system. The rule will trigger if the file in question is not in the trust database. This option is
 .B deprecated
-in favor of using obj_trust with execute permission when writing rules.
+in favor of using object \fBtrust\fP with execute permission when writing rules.
+Rules that use \fBdir=untrusted\fP emit a deprecation warning when parsed,
+and this compatibility option will be removed in a future release.
+For compatibility with older policies, a subject \fBdir=untrusted\fP rule
+paired with a path object at the same rule field position will not match a
+trusted object. This subject/object cross-reference is obsolete; use explicit
+object trust rules for new policy.
 .RE
 .TP
 .B ftype
@@ -120,10 +132,16 @@ The object is the file that the subject is interacting with. The fields in the r
 .RS
 .TP 12
 .B all
-This matches against any obbject. When used, this must be the only object in the rule.
+This matches against any object. When used, this must be the only object in the rule.
 .TP
 .B path
-This is the full path to the file that will be accessed. Globbing is not supported. You may also use the special keyword \fBuntrusted\fP to match on the object not being listed in the rpm database.
+This is the full path to the file that will be accessed. Values are exact paths
+unless they use the explicit
+.B glob:
+pattern prefix. See
+.B PATH GLOBBING
+below. You may also use the special keyword \fBuntrusted\fP to match on the
+object not being listed in the rpm database.
 .TP
 .B dir
 If you wish to match on access to any file in a directory, then use this by giving the full path to the directory. Its recommended to end with the / to ensure it matches a directory. There are 3 keywords that \fIdir\fP supports: \fBexecdirs\fP, \fBsystemdirs\fP, \fBuntrusted\fP. See the \fBdir\fP option under Subject for an explanation of these keywords.
@@ -144,6 +162,171 @@ is still accepted)
 This option matches against the hash of the file being accessed. The accepted hash length follows the trust source, so RPM entries built with SHA512 store SHA512 digests while other sources may continue to provide SHA256. The hash in the rules should be all lowercase letters and do NOT start with 0x. Lowercase is the default output of sha256sum and sha512sum. The SHA256HASH keyword remains for compatibility but is deprecated; prefer FILE_HASH for new rules.
 .RE
 
+.SH QUOTED VALUES
+Rule fields are separated by spaces. Enclose a complete string value in double
+quotes when it contains a space. The surrounding quotes are syntax and are not
+part of the value used for matching. This applies consistently to subject
+.B exe ,
+subject and object
+.B dir ,
+and object
+.BR path :
+
+.nf
+.B allow perm=execute all : dir="/tmp/first last/"
+.B allow perm=execute exe="/tmp/first last/tool" : all
+.B allow perm=execute all : path="/tmp/first last/tool"
+.fi
+
+Double quotes can also be used in named string-set definitions and in each
+comma-separated string value. Within a quoted value, a backslash before a
+double quote or another backslash represents that character. Other backslashes
+are preserved, so glob patterns retain their normal backslash behavior.
+
+Percent escapes are not interpreted in rules. For example,
+.B dir="/tmp/first%20last/"
+matches a literal percent sign followed by \fB20\fP, not a space. A backslash
+before a space and shell-style single quotes are not rule-file quoting forms;
+double quotes are the only supported way to include a literal space in a rule
+value.
+
+.SH PATH GLOBBING
+Rule values use exact matching by default. Prefix a value with
+.B glob:
+to request pattern matching. This explicit marker distinguishes exact paths
+from patterns, so path names containing literal
+.BR * ,
+.BR ? ,
+or
+.B [
+characters keep their historical exact-match meaning. For example,
+.B path=/tmp/name[1]
+matches only that literal path, while
+.B path=glob:/tmp/name[1]
+uses
+.B [1]
+as a bracket expression and matches
+.BR /tmp/name1 .
+
+The
+.B glob:
+prefix is supported only by the subject
+.B exe
+and object
+.B path
+attributes, and the pattern after the prefix must be an absolute path. The
+.B dir
+attribute remains a literal directory prefix; use it instead of a glob when a
+rule applies to a complete subtree rooted at a fixed directory. An unmarked
+.B dir
+value containing metacharacters remains literal. A
+.B glob:
+value assigned to
+.BR dir ,
+or to any attribute other than
+.B exe
+and
+.BR path ,
+is a rule error, including when the value comes from a named set. Use subject
+.B exe
+or object
+.B path
+when glob matching is required.
+
+The pattern following
+.B glob:
+uses
+.BR fnmatch (3)
+syntax. A
+.B *
+matches zero or more characters,
+.B ?
+matches one character, and bracket expressions such as
+.B [0-9]
+match one character from the expression. Matching is case-sensitive and must
+cover the complete path. Wildcards do not match a slash, so each variable path
+component must be written explicitly. A wildcard does not match a leading
+period in a path component unless the period appears explicitly in the
+pattern. Backslash quotes a metacharacter. Recursive
+.B **
+globstar matching is not supported.
+
+When a glob value contains a space, quote the complete value, including the
+.B glob:
+prefix. For example:
+
+.nf
+.B allow perm=execute all : path="glob:/tmp/first last/*"
+.B allow perm=execute exe="glob:/tmp/first last/*" : all
+.fi
+
+The quotes are removed before glob validation and matching. The
+.B dir
+attribute remains a literal prefix and does not accept a quoted or unquoted
+.B glob:
+value.
+
+Bracket ranges such as
+.B [a-z]
+and named character classes such as
+.B [[:alpha:]]
+use the locale active in the daemon. Avoid ranges and named classes when policy
+must produce identical matches in every locale; use exact alternatives or
+enumerate the intended characters instead.
+
+For example,
+.B glob:/home/*/bin/tool
+matches
+.B /home/alice/bin/tool
+but not
+.B /home/alice/project/bin/tool
+or
+.BR /home/.admin/bin/tool .
+Each pattern in a comma-separated attribute value or named string set needs its
+own
+.B glob:
+prefix. Exact paths and patterns may be mixed in the same set. Rule order is
+unchanged: rules are evaluated from top to bottom, and the first complete rule
+match determines the decision.
+
+The concrete object
+.B path
+is obtained from the event file descriptor through
+.IR /proc/self/fd/ ,
+and the subject
+.B exe
+path is obtained through
+.IR /proc/PID/exe .
+Symbolic links have therefore already been followed, so a rule normally matches
+the reported target path rather than the symbolic link name used by the
+application. Hard links and mount aliases can expose different concrete paths
+for the same inode; policy that must cover those aliases needs an exact value or
+pattern for each reported path.
+
+Globbing selects paths; it does not expand the pattern, alter the path reported
+in logs, or make matching files trusted. Trust database entries continue to use
+concrete paths. An allow rule for a user-writable location should normally pair
+an object
+.B path
+glob with object
+.B trust=1
+or an explicit
+.B FILE_HASH
+constraint. A subject
+.B exe
+glob in a user-writable location should normally require subject
+.BR trust=1 .
+Otherwise, any file whose name fits the pattern can receive the allow decision.
+Prefer exact paths, named sets of exact paths, or
+.B dir
+when they express the policy because exact and prefix matching are less
+expensive than glob evaluation.
+
+.nf
+.B deny_audit perm=execute all : path=glob:/opt/vendor/product-*/bin/tool
+.B allow perm=execute all : path=glob:/home/*/bin/tool trust=1
+.fi
+
 .SH SETS
 Set is a named group of values of the same type. Fapolicyd internally distinguishes between INT and STRING set types. You can define your own set and use it as a value for a specific rule attribute. The definition is in key=value syntax and starts with a set name. The set name has to start with '%' and the rest is alphanumeric or '_'. The value is a comma separated list. The set type is inherited from the first item in the list. If that can be turned into number then whole list is expected to carry numbers. One can use these sets as a value for subject and object attributes. It is also possible to use a plain list as an attribute value without previous definition. The assigned set has to match the attribute type. It is not possible set groups for TRUST and PATTERN attributes.
 
@@ -151,7 +334,7 @@ Set is a named group of values of the same type. Fapolicyd internally distinguis
 .SS SETS EXAMPLES
 .nf
 .B # definition
-.b # string set
+.B # string set
 .B %python=/usr/bin/python2.7,/usr/bin/python3.6
 .B allow exe=%python : all trust=1
 .B #
@@ -160,6 +343,24 @@ Set is a named group of values of the same type. Fapolicyd internally distinguis
 .B %uuids=0,1000
 .B allow uid=%uuids : all
 .fi
+
+.SS LANGUAGE SET EXTENSIONS
+The installed \fB%languages\fR set identifies MIME types that policy treats as
+language or interpreter content. A package may add a MIME type without
+modifying the distribution-owned definition by placing a naturally ordered
+macro fragment after \fI10-languages.rules\fR and before policy rules. For
+example, \fI11-vendor-languages.rules\fR can contain:
+
+.nf
+.B %languages+=application/x-vendor-script
+.fi
+
+The \fB+=\fR form is available only for \fB%languages\fR. It requires the base
+set to have been defined already, does not replace it, and treats an existing
+MIME type as a no-op. Run \fBfagenrules\fR after adding or removing a fragment.
+The added value must also be a MIME type emitted by fapolicyd's file type
+detector or the system magic database; adding it to the set alone does not add
+file type detection.
 
 .SH NOTES
 When writing rules, you should keep them focused to one goal and store them in one file. These rule files are kept in the /etc/fapolicyd/rules.d directory. During daemon startup,
@@ -196,6 +397,7 @@ The following rules illustrate the rule syntax.
 .BR fapolicyd (8),
 .B fagenrules (8),
 .BR fapolicyd-cli (8),
+.BR fnmatch (3),
 and
 .BR fapolicyd.conf (5)
 

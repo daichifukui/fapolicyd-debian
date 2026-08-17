@@ -34,8 +34,11 @@
 #include <stdint.h>
 #include <time.h>
 #include <errno.h>
+#include <libudev.h>
 
 #include "attr-lookup-metrics.h"
+#include "daemon-config.h"
+#include "decision-context.h"
 #include "event.h"
 #include "database.h"
 #include "decision-timing.h"
@@ -61,18 +64,37 @@
 	(SUBJECT_BUILDING_STALE_MS * NSEC_PER_MSEC)
 #define SUBJECT_BUILDING_LOG_INTERVAL 60
 
-static Queue *subj_cache = NULL;
-static Queue *obj_cache = NULL;
-static bool obj_cache_warned = false;
-static unsigned int early_subj_cache_evictions = 0;
-static unsigned int building_tracer_evictions = 0;
-static unsigned int building_stale_evictions = 0;
-static struct message_rate_limit building_tracer_log =
-	MESSAGE_RATE_LIMIT_INIT(SUBJECT_BUILDING_LOG_INTERVAL);
-static struct message_rate_limit building_stale_log =
-	MESSAGE_RATE_LIMIT_INIT(SUBJECT_BUILDING_LOG_INTERVAL);
+static struct decision_context default_decision_context = {
+	.building_tracer_rate_limit =
+		MESSAGE_RATE_LIMIT_INIT(SUBJECT_BUILDING_LOG_INTERVAL),
+	.building_stale_rate_limit =
+		MESSAGE_RATE_LIMIT_INIT(SUBJECT_BUILDING_LOG_INTERVAL),
+};
+static __thread struct decision_context *current_decision_context;
+static struct decision_context *report_contexts;
 
-atomic_bool needs_flush = false;
+static inline struct decision_context *active_decision_context(void)
+{
+	if (current_decision_context == NULL)
+		return &default_decision_context;
+	return current_decision_context;
+}
+
+#define subj_cache (active_decision_context()->subject_cache)
+#define obj_cache (active_decision_context()->object_cache)
+#define obj_cache_warned (active_decision_context()->object_cache_warned)
+#define early_subj_cache_evictions \
+	(active_decision_context()->early_subject_cache_evictions)
+#define building_tracer_evictions \
+	(active_decision_context()->building_tracer_evict_count)
+#define building_stale_evictions \
+	(active_decision_context()->building_stale_evict_count)
+#define building_tracer_log \
+	(active_decision_context()->building_tracer_rate_limit)
+#define building_stale_log \
+	(active_decision_context()->building_stale_rate_limit)
+
+static atomic_ulong object_cache_flush_generation;
 
 enum building_evict_reason {
 	BUILDING_EVICT_TRACER,
@@ -87,6 +109,200 @@ struct building_evict_context {
 	uint64_t age_ns;
 	unsigned int event_count;
 };
+
+/*
+ * decision_context_current - return active mutable decision state.
+ *
+ * A default empty context is available before the daemon initializes the real
+ * caches so policy-only tests can still use the logging buffer.
+ */
+struct decision_context *decision_context_current(void)
+{
+	return active_decision_context();
+}
+
+/*
+ * decision_context_set_current - publish the active decision context.
+ * @ctx: context to use, or NULL to restore the default empty context.
+ * Returns nothing.
+ */
+void decision_context_set_current(struct decision_context *ctx)
+{
+	current_decision_context = ctx;
+}
+
+/*
+ * decision_context_close_file_helpers - release context-owned file state.
+ * @ctx: context whose libmagic, udev, and device cache state should be freed.
+ * Returns nothing.
+ */
+void decision_context_close_file_helpers(struct decision_context *ctx)
+{
+	if (ctx == NULL)
+		return;
+
+	if (ctx->file_udev) {
+		udev_unref(ctx->file_udev);
+		ctx->file_udev = NULL;
+	}
+	if (ctx->magic_fast) {
+		magic_close(ctx->magic_fast);
+		ctx->magic_fast = NULL;
+	}
+	if (ctx->magic_full) {
+		magic_close(ctx->magic_full);
+		ctx->magic_full = NULL;
+	}
+	free(ctx->device_cache.devname);
+	ctx->device_cache.devname = NULL;
+	ctx->device_cache.device = 0;
+}
+
+/*
+ * decision_context_set_worker_id - label a context for per-worker reports.
+ * @ctx: worker-owned decision context to label.
+ * @worker_id: decision worker index that owns @ctx.
+ * Returns nothing.
+ */
+void decision_context_set_worker_id(struct decision_context *ctx,
+		unsigned int worker_id)
+{
+	if (ctx)
+		ctx->worker_id = worker_id;
+}
+
+/*
+ * decision_context_register - expose a worker context to report aggregation.
+ * @ctx: context whose private counters should be included in reports.
+ * Returns nothing.
+ */
+static void decision_context_register(struct decision_context *ctx)
+{
+	if (ctx == NULL || ctx == &default_decision_context ||
+	    ctx->report_registered)
+		return;
+
+	ctx->report_next = report_contexts;
+	ctx->report_registered = true;
+	report_contexts = ctx;
+}
+
+/*
+ * decision_context_unregister - remove a context from report aggregation.
+ * @ctx: context being destroyed.
+ * Returns nothing.
+ */
+static void decision_context_unregister(struct decision_context *ctx)
+{
+	struct decision_context **cur = &report_contexts;
+
+	if (ctx == NULL || !ctx->report_registered)
+		return;
+
+	while (*cur) {
+		if (*cur == ctx) {
+			*cur = ctx->report_next;
+			ctx->report_next = NULL;
+			ctx->report_registered = false;
+			return;
+		}
+		cur = &(*cur)->report_next;
+	}
+
+	ctx->report_next = NULL;
+	ctx->report_registered = false;
+}
+
+/*
+ * decision_context_for_each - visit contexts that own decision state.
+ * @iter: callback invoked for each registered context.
+ * @data: caller-private callback data.
+ *
+ * Policy-only tests can run without init_event_system(). In that case the
+ * default thread context is visited so metrics recorded through
+ * decision_context_current() remain visible to reports.
+ */
+void decision_context_for_each(decision_context_iter_fn iter, void *data)
+{
+	struct decision_context *ctx;
+
+	if (iter == NULL)
+		return;
+
+	if (report_contexts == NULL) {
+		iter(active_decision_context(), data);
+		return;
+	}
+
+	for (ctx = report_contexts; ctx; ctx = ctx->report_next)
+		iter(ctx, data);
+}
+
+/*
+ * decision_context_init_rate_limits - initialize per-context log throttles.
+ * @ctx: context to initialize.
+ * Returns nothing.
+ */
+static void decision_context_init_rate_limits(struct decision_context *ctx)
+{
+	atomic_init(&ctx->building_tracer_rate_limit.last_log, 0);
+	ctx->building_tracer_rate_limit.interval =
+		SUBJECT_BUILDING_LOG_INTERVAL;
+	atomic_init(&ctx->building_stale_rate_limit.last_log, 0);
+	ctx->building_stale_rate_limit.interval = SUBJECT_BUILDING_LOG_INTERVAL;
+}
+
+/*
+ * decision_context_init_policy_counters - initialize policy metric counters.
+ * @counters: policy counter block to initialize.
+ * Returns nothing.
+ */
+static void decision_context_init_policy_counters(
+		struct decision_policy_counters *counters)
+{
+	atomic_init(&counters->allowed, 0);
+	atomic_init(&counters->denied, 0);
+	atomic_init(&counters->allowed_by_rule, 0);
+	atomic_init(&counters->allowed_by_fallthrough, 0);
+	atomic_init(&counters->fallthrough_open, 0);
+	atomic_init(&counters->fallthrough_execute, 0);
+	atomic_init(&counters->fallthrough_trusted, 0);
+	atomic_init(&counters->fallthrough_untrusted, 0);
+	atomic_init(&counters->fallthrough_trust_unknown, 0);
+	atomic_init(&counters->fallthrough_executable, 0);
+	atomic_init(&counters->fallthrough_programmatic, 0);
+	atomic_init(&counters->fallthrough_sharedlib, 0);
+	atomic_init(&counters->fallthrough_unknown_ftype, 0);
+	atomic_init(&counters->fallthrough_other_ftype, 0);
+}
+
+/*
+ * object_cache_flush_generation_snapshot - read the global object-cache
+ * invalidation generation.
+ *
+ * Returns the latest generation requested by trust database publishers.
+ */
+unsigned long object_cache_flush_generation_snapshot(void)
+{
+	return atomic_load_explicit(&object_cache_flush_generation,
+				    memory_order_acquire);
+}
+
+/*
+ * request_object_cache_flush - publish an object-cache invalidation.
+ *
+ * Each decision worker owns a private object cache, so trust database updates
+ * must be broadcast as a generation. Workers compare this global value with
+ * the generation last applied to their local context and flush independently
+ * before processing the next event.
+ *
+ * Returns the newly published generation.
+ */
+unsigned long request_object_cache_flush(void)
+{
+	return atomic_fetch_add_explicit(&object_cache_flush_generation, 1,
+					 memory_order_acq_rel) + 1;
+}
 
 /*
  * event_now_ns - read monotonic time for BUILDING age checks.
@@ -169,10 +385,12 @@ static void record_building_evict(enum building_evict_reason reason,
 	struct message_rate_limit *log_limit;
 
 	if (reason == BUILDING_EVICT_TRACER) {
-		building_tracer_evictions++;
+		atomic_fetch_add_explicit(&building_tracer_evictions, 1,
+					  memory_order_relaxed);
 		log_limit = &building_tracer_log;
 	} else {
-		building_stale_evictions++;
+		atomic_fetch_add_explicit(&building_stale_evictions, 1,
+					  memory_order_relaxed);
 		log_limit = &building_stale_log;
 	}
 
@@ -211,11 +429,13 @@ static void subject_evict_warn(s_array *s)
 		if (!((s->info->state == STATE_REOPEN) &&
 		      (s->info->elf_info & (HAS_SHEBANG|TEXT_SCRIPT))) ) {
 			warn = 1;
-			early_subj_cache_evictions++;
+			atomic_fetch_add_explicit(&early_subj_cache_evictions,
+						  1, memory_order_relaxed);
 		}
 	}
 
-	if (early_subj_cache_evictions > 5)
+	if (atomic_load_explicit(&early_subj_cache_evictions,
+				 memory_order_relaxed) > 5)
 		return;
 
 	if (warn) {
@@ -255,19 +475,25 @@ __attribute__((cold))
 static void obj_evict_warn(void *unused)
 {
 	unsigned long evicts, miss, hit, lookups, e_over_m, e_over_q;
+	unsigned long raw_evictions;
+	unsigned int count;
 	unsigned int occ, thr_m = 0, thr_q = 0;
 
 	if (obj_cache_warned)
 		return;
 
-	if (obj_cache->evictions & 0xF)
+	raw_evictions = atomic_load_explicit(&obj_cache->evictions,
+					     memory_order_relaxed);
+	if (raw_evictions & 0xF)
 		return;
 
-	evicts = obj_cache->evictions + 1;
-	miss = obj_cache->misses + 1;
-	hit = obj_cache->hits;
+	evicts = raw_evictions + 1;
+	miss = atomic_load_explicit(&obj_cache->misses,
+				    memory_order_relaxed) + 1;
+	hit = atomic_load_explicit(&obj_cache->hits, memory_order_relaxed);
 	lookups = hit + miss;
-	occ = (obj_cache->count * 100) / obj_cache->total;
+	count = atomic_load_explicit(&obj_cache->count, memory_order_relaxed);
+	occ = (count * 100) / obj_cache->total;
 	e_over_m = (evicts * 100) / miss;
 	e_over_q = (evicts * 100) / (lookups ? lookups : 1);
 
@@ -299,74 +525,188 @@ static void obj_evict_warn(void *unused)
 	}
 }
 
-// Return 0 on success and 1 on error
-int init_event_system(const conf_t *config)
+/*
+ * decision_context_destroy - release one worker's mutable decision state.
+ * @ctx: context returned by decision_context_create().
+ *
+ * The caller must stop the owning worker before destroying its context. The
+ * cleanup disables cache eviction warnings because every live entry is being
+ * intentionally discarded.
+ */
+void decision_context_destroy(struct decision_context *ctx)
 {
+	if (ctx == NULL || ctx == &default_decision_context)
+		return;
+
+	/* We're intentionally clearing the caches; disable warnings */
+	if (ctx->subject_cache)
+		ctx->subject_cache->evict_cb = NULL;
+	if (atomic_load_explicit(&ctx->early_subject_cache_evictions,
+				 memory_order_relaxed))
+		msg(LOG_WARNING,
+		   "Processes are being evicted from the subject cache before "
+		   "pattern detection completes: increase subj_cache_size "
+		   "(total early evictions: %u)",
+		   atomic_load_explicit(&ctx->early_subject_cache_evictions,
+					memory_order_relaxed));
+	if (ctx->object_cache)
+		ctx->object_cache->evict_cb = NULL;
+	if (ctx->object_cache_warned)
+		msg(LOG_WARNING,
+		  "object cache eviction ratios high: increase obj_cache_size");
+
+	decision_context_unregister(ctx);
+	decision_context_close_file_helpers(ctx);
+	destroy_lru(ctx->subject_cache);
+	destroy_lru(ctx->object_cache);
+	decision_defer_destroy(&ctx->defer_queue);
+	free(ctx->working_buffer);
+	if (current_decision_context == ctx)
+		decision_context_set_current(NULL);
+	free(ctx);
+}
+
+/*
+ * decision_context_create - allocate private mutable state for one worker.
+ * @config: daemon cache and defer sizing configuration.
+ *
+ * The returned context owns its subject cache, object cache, defer array,
+ * policy counters, logging buffer storage, and file helper state. File helper
+ * handles are opened later by file_init() after the daemon has dropped to its
+ * runtime credentials.
+ *
+ * Returns a new registered context, or NULL on allocation failure.
+ */
+struct decision_context *decision_context_create(const struct conf *config)
+{
+	struct decision_context *ctx;
+
+	if (config == NULL)
+		return NULL;
+
+	ctx = calloc(1, sizeof(*ctx));
+	if (ctx == NULL)
+		return NULL;
+	decision_context_init_rate_limits(ctx);
+	atomic_init(&ctx->early_subject_cache_evictions, 0);
+	atomic_init(&ctx->building_tracer_evict_count, 0);
+	atomic_init(&ctx->building_stale_evict_count, 0);
+	decision_context_init_policy_counters(&ctx->policy_counters);
+
 	/*
 	 * Attach subject_evict_warn so we can see when fast PID turnover
 	 * drops a subject before classification completes.  Without all the
 	 * paths collected ld.so can report spurious access denials.  A larger
 	 * subj_cache_size lengthens the window and avoids this condition.
 	 */
-	subj_cache=init_lru(config->subj_cache_size,
+	ctx->subject_cache = init_lru(config->subj_cache_size,
 				(void (*)(void *))subject_clear, "Subject",
 				(void (*)(void *))subject_evict_warn);
-	if (!subj_cache)
-		return 1;
-
-	obj_cache = init_lru(config->obj_cache_size,
-				(void (*)(void *))object_clear, "Object",
-				obj_evict_warn);
-	if (!obj_cache) {
-		destroy_lru(subj_cache);
-		subj_cache = NULL;
-		return 1;
+	if (!ctx->subject_cache) {
+		decision_context_destroy(ctx);
+		return NULL;
 	}
 
+	ctx->object_cache = init_lru(config->obj_cache_size,
+				(void (*)(void *))object_clear, "Object",
+				obj_evict_warn);
+	if (!ctx->object_cache) {
+		decision_context_destroy(ctx);
+		return NULL;
+	}
+	ctx->object_cache_flush_generation =
+		object_cache_flush_generation_snapshot();
+
+	if (decision_defer_init(&ctx->defer_queue, config->subj_cache_size)) {
+		decision_context_destroy(ctx);
+		return NULL;
+	}
+	decision_defer_metrics_snapshot_reset(&ctx->defer_queue,
+					      &ctx->last_defer_metrics, 0);
+	decision_context_register(ctx);
+
+	return ctx;
+}
+
+// Return 0 on success and 1 on error
+int init_event_system(const conf_t *config)
+{
+	struct decision_context *ctx = decision_context_create(config);
+
+	if (ctx == NULL)
+		return 1;
+	decision_context_set_current(ctx);
 	return 0;
 }
 
 static int flush_cache(void)
 {
-	if (obj_cache->count == 0)
+	Queue *old_cache = obj_cache;
+	Queue *new_cache;
+	unsigned int size;
+
+	if (old_cache == NULL)
+		return 1;
+	if (atomic_load_explicit(&old_cache->count, memory_order_relaxed) == 0)
 		return 0;
 
-	const unsigned int size = obj_cache->total;
+	size = old_cache->total;
 
 	msg(LOG_DEBUG, "Flushing object cache");
-	obj_cache->evict_cb = NULL;
-	destroy_lru(obj_cache);
-
-	obj_cache = init_lru(size,
-				(void (*)(void *))object_clear, "Object",
-				obj_evict_warn);
-	if (!obj_cache)
+	new_cache = init_lru(size,
+			     (void (*)(void *))object_clear, "Object",
+			     obj_evict_warn);
+	if (!new_cache)
 		return 1;
+
+	old_cache->evict_cb = NULL;
+	destroy_lru(old_cache);
+	obj_cache = new_cache;
 
 	msg(LOG_DEBUG, "Flushed");
 
 	return 0;
 }
 
+/*
+ * flush_cache_if_needed - apply pending object-cache invalidations locally.
+ *
+ * Trust database updates advance a global generation. Since every decision
+ * context owns its own object cache, each worker must compare and update its
+ * local generation instead of consuming a single global flag.
+ *
+ * Returns 0 on success and 1 if the cache could not be rebuilt.
+ */
+static int flush_cache_if_needed(void)
+{
+	struct decision_context *ctx = active_decision_context();
+	unsigned long generation;
+	struct decision_timing_span timing;
+	int rc;
+
+	generation = object_cache_flush_generation_snapshot();
+	if (ctx->object_cache_flush_generation == generation)
+		return 0;
+
+	decision_timing_stage_begin(DECISION_TIMING_STAGE_CACHE_FLUSH,
+				    &timing);
+	rc = flush_cache();
+	decision_timing_stage_end(&timing);
+	if (rc == 0)
+		ctx->object_cache_flush_generation = generation;
+
+	return rc;
+}
+
 void destroy_event_system(void)
 {
-	/* We're intentionally clearing the caches; disable warnings */
-	if (subj_cache)
-		subj_cache->evict_cb = NULL;
-	if (early_subj_cache_evictions)
-		msg(LOG_WARNING,
-		   "Processes are being evicted from the subject cache before "
-		   "pattern detection completes: increase subj_cache_size "
-		   "(total early evictions: %u)", early_subj_cache_evictions);
-	if (obj_cache)
-		obj_cache->evict_cb = NULL;
-	if (obj_cache_warned)
-		msg(LOG_WARNING,
-		  "object cache eviction ratios high: increase obj_cache_size");
-	destroy_lru(subj_cache);
-	destroy_lru(obj_cache);
-	subj_cache = NULL;
-	obj_cache = NULL;
+	struct decision_context *ctx;
+
+	while (report_contexts) {
+		ctx = report_contexts;
+		decision_context_destroy(ctx);
+	}
+	decision_context_set_current(NULL);
 }
 
 static inline void reset_subject_attributes(s_array *s)
@@ -577,13 +917,8 @@ int new_event(const struct fanotify_event_metadata *m, event_t *e)
 	struct file_info *finfo;
 	struct decision_timing_span timing;
 
-	if (atomic_exchange_explicit(&needs_flush, false,
-				     memory_order_acq_rel)) {
-		decision_timing_stage_begin(
-			DECISION_TIMING_STAGE_CACHE_FLUSH, &timing);
-		flush_cache();
-		decision_timing_stage_end(&timing);
-	}
+	if (flush_cache_if_needed())
+		return 1;
 
 	// Transfer things from fanotify structs to ours
 	e->pid = m->pid;
@@ -823,10 +1158,9 @@ int new_event(const struct fanotify_event_metadata *m, event_t *e)
  *
  * Return: pointer to the requested attribute on success, NULL otherwise.
  */
-subject_attr_t *fetch_proc_status(event_t *e, subject_type_t t)
+static subject_attr_t *fetch_proc_status(event_t *e, subject_type_t t)
 {
-	unsigned int mask = policy_get_rules_proc_status_mask();
-	mask |= policy_get_syslog_proc_status_mask();
+	unsigned int mask = policy_get_proc_status_mask();
 	struct proc_status_info info = {
 		.ppid = -1,
 		.uid = NULL,
@@ -1172,7 +1506,8 @@ static void print_queue_stats(FILE *f, const struct lru_metrics *metrics)
  */
 static void print_cache_config(FILE *f, const struct lru_metrics *metrics)
 {
-	fprintf(f, "%s cache size: %u\n", metrics->name, metrics->total);
+	fprintf(f, "Per worker %s cache size: %u\n",
+		metrics->name, metrics->total);
 }
 
 /*
@@ -1206,6 +1541,182 @@ static void print_cache_metrics(FILE *f, const struct lru_metrics *metrics)
 		metrics->hits ? (100*metrics->evictions)/metrics->hits : 0);
 }
 
+struct cache_worker_snapshot {
+	unsigned int worker_id;
+	struct lru_metrics subject;
+	struct lru_metrics object;
+	unsigned int early_evictions;
+	unsigned int tracer_evictions;
+	unsigned int stale_evictions;
+};
+
+struct cache_report_snapshot {
+	struct lru_metrics subject;
+	struct lru_metrics object;
+	unsigned int early_evictions;
+	unsigned int tracer_evictions;
+	unsigned int stale_evictions;
+	unsigned int worker_count;
+	struct cache_worker_snapshot workers[DAEMON_CONFIG_DECISION_THREADS_MAX];
+	int reset;
+};
+
+/*
+ * lru_metrics_merge - fold one worker cache snapshot into an aggregate.
+ * @aggregate: total cache metrics reported to operators.
+ * @metrics: metrics copied from one worker-owned cache.
+ * Returns nothing.
+ */
+static void lru_metrics_merge(struct lru_metrics *aggregate,
+		const struct lru_metrics *metrics)
+{
+	aggregate->count += metrics->count;
+	aggregate->total += metrics->total;
+	aggregate->hits += metrics->hits;
+	aggregate->misses += metrics->misses;
+	aggregate->collisions += metrics->collisions;
+	aggregate->evictions += metrics->evictions;
+}
+
+/*
+ * cache_report_snapshot_context - snapshot one worker context for reports.
+ * @ctx: worker context being sampled.
+ * @data: struct cache_report_snapshot aggregate.
+ * Returns nothing.
+ */
+static void cache_report_snapshot_context(struct decision_context *ctx,
+		void *data)
+{
+	struct cache_report_snapshot *snapshot = data;
+	struct cache_worker_snapshot *worker = NULL;
+	unsigned int index;
+
+	if (ctx == NULL || snapshot == NULL)
+		return;
+
+	index = snapshot->worker_count;
+	if (index < DAEMON_CONFIG_DECISION_THREADS_MAX) {
+		worker = &snapshot->workers[index];
+		worker->worker_id = ctx->worker_id;
+		lru_metrics_snapshot(ctx->subject_cache, &worker->subject,
+				      snapshot->reset);
+		lru_metrics_snapshot(ctx->object_cache, &worker->object,
+				      snapshot->reset);
+		lru_metrics_merge(&snapshot->subject, &worker->subject);
+		lru_metrics_merge(&snapshot->object, &worker->object);
+	} else {
+		struct lru_metrics metrics;
+
+		lru_metrics_snapshot(ctx->subject_cache, &metrics,
+				      snapshot->reset);
+		lru_metrics_merge(&snapshot->subject, &metrics);
+		lru_metrics_snapshot(ctx->object_cache, &metrics,
+				      snapshot->reset);
+		lru_metrics_merge(&snapshot->object, &metrics);
+	}
+
+	if (snapshot->reset) {
+		unsigned int early = atomic_exchange_explicit(
+			&ctx->early_subject_cache_evictions, 0,
+			memory_order_relaxed);
+		unsigned int tracer = atomic_exchange_explicit(
+			&ctx->building_tracer_evict_count, 0,
+			memory_order_relaxed);
+		unsigned int stale = atomic_exchange_explicit(
+			&ctx->building_stale_evict_count, 0,
+			memory_order_relaxed);
+		snapshot->early_evictions += early;
+		snapshot->tracer_evictions += tracer;
+		snapshot->stale_evictions += stale;
+		if (worker) {
+			worker->early_evictions = early;
+			worker->tracer_evictions = tracer;
+			worker->stale_evictions = stale;
+		}
+	} else {
+		unsigned int early = atomic_load_explicit(
+			&ctx->early_subject_cache_evictions,
+			memory_order_relaxed);
+		unsigned int tracer = atomic_load_explicit(
+			&ctx->building_tracer_evict_count,
+			memory_order_relaxed);
+		unsigned int stale = atomic_load_explicit(
+			&ctx->building_stale_evict_count,
+			memory_order_relaxed);
+		snapshot->early_evictions += early;
+		snapshot->tracer_evictions += tracer;
+		snapshot->stale_evictions += stale;
+		if (worker) {
+			worker->early_evictions = early;
+			worker->tracer_evictions = tracer;
+			worker->stale_evictions = stale;
+		}
+	}
+	if (snapshot->worker_count < DAEMON_CONFIG_DECISION_THREADS_MAX)
+		snapshot->worker_count++;
+}
+
+/*
+ * cache_report_snapshot_reset - aggregate cache counters across workers.
+ * @snapshot: destination for aggregate cache and BUILDING eviction metrics.
+ * @reset: non-zero resets interval counters after copying them.
+ * Returns nothing.
+ */
+static void cache_report_snapshot_reset(struct cache_report_snapshot *snapshot,
+		int reset)
+{
+	memset(snapshot, 0, sizeof(*snapshot));
+	snapshot->subject.name = "Subject";
+	snapshot->object.name = "Object";
+	snapshot->reset = reset;
+	decision_context_for_each(cache_report_snapshot_context, snapshot);
+}
+
+/*
+ * cache_worker_snapshot_sort - order worker snapshots by worker id.
+ * @workers: worker snapshot array.
+ * @count: number of populated entries in @workers.
+ * Returns nothing.
+ */
+static void cache_worker_snapshot_sort(struct cache_worker_snapshot *workers,
+		unsigned int count)
+{
+	unsigned int i, j;
+
+	for (i = 0; i < count; i++) {
+		for (j = i + 1; j < count; j++) {
+			struct cache_worker_snapshot tmp;
+
+			if (workers[i].worker_id <= workers[j].worker_id)
+				continue;
+			tmp = workers[i];
+			workers[i] = workers[j];
+			workers[j] = tmp;
+		}
+	}
+}
+
+/*
+ * print_cache_metrics_worker - write one worker's cache counters.
+ * @f: report stream.
+ * @worker_id: decision worker that owns these cache counters.
+ * @metrics: cache metrics snapshot.
+ * Returns nothing.
+ */
+static void print_cache_metrics_worker(FILE *f, unsigned int worker_id,
+		const struct lru_metrics *metrics)
+{
+	fprintf(f, "  Decision worker %u %s hits: %lu\n",
+		worker_id, metrics->name, metrics->hits);
+	fprintf(f, "  Decision worker %u %s misses: %lu\n",
+		worker_id, metrics->name, metrics->misses);
+	fprintf(f, "  Decision worker %u %s collisions: %lu\n",
+		worker_id, metrics->name, metrics->collisions);
+	fprintf(f, "  Decision worker %u %s evictions: %lu (%lu%%)\n",
+		worker_id, metrics->name, metrics->evictions,
+		metrics->hits ? (100*metrics->evictions)/metrics->hits : 0);
+}
+
 void run_usage_report(const conf_t *config, FILE *f)
 {
 	time_t t;
@@ -1224,7 +1735,8 @@ void run_usage_report(const conf_t *config, FILE *f)
 		fprintf(f,
 "---------------------------------------------------------------------------\n"
 			);
-		if (obj_cache->count == 0) {
+		if (atomic_load_explicit(&obj_cache->count,
+					 memory_order_relaxed) == 0) {
 			fprintf(f, "(none)\n");
 			return;
 		}
@@ -1265,7 +1777,8 @@ void run_usage_report(const conf_t *config, FILE *f)
 		fprintf(f,
 "---------------------------------------------------------------------------\n"
 			);
-		if (subj_cache->count == 0) {
+		if (atomic_load_explicit(&subj_cache->count,
+					 memory_order_relaxed) == 0) {
 			fprintf(f, "(none)\n");
 			return;
 		}
@@ -1323,15 +1836,22 @@ void do_cache_reports(FILE *f)
  */
 void do_cache_config_report(FILE *f)
 {
-	struct lru_metrics metrics;
+	struct cache_report_snapshot snapshot;
+	struct lru_metrics subject;
+	struct lru_metrics object;
 
 	if (f == NULL)
 		return;
 
-	lru_metrics_snapshot(subj_cache, &metrics, 0);
-	print_cache_config(f, &metrics);
-	lru_metrics_snapshot(obj_cache, &metrics, 0);
-	print_cache_config(f, &metrics);
+	cache_report_snapshot_reset(&snapshot, 0);
+	subject = snapshot.subject;
+	object = snapshot.object;
+	if (snapshot.worker_count) {
+		subject.total /= snapshot.worker_count;
+		object.total /= snapshot.worker_count;
+	}
+	print_cache_config(f, &subject);
+	print_cache_config(f, &object);
 }
 
 /*
@@ -1341,15 +1861,14 @@ void do_cache_config_report(FILE *f)
  */
 void do_cache_utilization_report(FILE *f)
 {
-	struct lru_metrics metrics;
+	struct cache_report_snapshot snapshot;
 
 	if (f == NULL)
 		return;
 
-	lru_metrics_snapshot(subj_cache, &metrics, 0);
-	print_cache_utilization(f, &metrics);
-	lru_metrics_snapshot(obj_cache, &metrics, 0);
-	print_cache_utilization(f, &metrics);
+	cache_report_snapshot_reset(&snapshot, 0);
+	print_cache_utilization(f, &snapshot.subject);
+	print_cache_utilization(f, &snapshot.object);
 }
 
 /*
@@ -1359,15 +1878,18 @@ void do_cache_utilization_report(FILE *f)
  */
 void do_cache_health_report(FILE *f)
 {
+	struct cache_report_snapshot snapshot;
+
 	if (f == NULL)
 		return;
 
+	cache_report_snapshot_reset(&snapshot, 0);
 	fprintf(f, "Early subject cache evictions: %u\n",
-		early_subj_cache_evictions);
+		snapshot.early_evictions);
 	fprintf(f, "Subject BUILDING tracer evictions: %u\n",
-		building_tracer_evictions);
+		snapshot.tracer_evictions);
 	fprintf(f, "Subject BUILDING stale evictions: %u\n",
-		building_stale_evictions);
+		snapshot.stale_evictions);
 }
 
 /*
@@ -1378,32 +1900,50 @@ void do_cache_health_report(FILE *f)
  */
 void do_cache_metrics_report_reset(FILE *f, int reset)
 {
-	struct lru_metrics metrics;
-	unsigned int early_evictions = early_subj_cache_evictions;
-	unsigned int tracer_evictions = building_tracer_evictions;
-	unsigned int stale_evictions = building_stale_evictions;
+	struct cache_report_snapshot snapshot;
 
 	if (f == NULL)
 		return;
 
-	if (reset) {
-		early_subj_cache_evictions = 0;
-		building_tracer_evictions = 0;
-		building_stale_evictions = 0;
-	}
+	cache_report_snapshot_reset(&snapshot, reset);
 
 	fprintf(f, "\nSubject cache effectiveness:\n");
-	lru_metrics_snapshot(subj_cache, &metrics, reset);
-	print_cache_metrics(f, &metrics);
-	fprintf(f, "Early subject cache evictions: %u\n", early_evictions);
+	print_cache_metrics(f, &snapshot.subject);
+	fprintf(f, "Early subject cache evictions: %u\n",
+		snapshot.early_evictions);
 	fprintf(f, "Subject BUILDING tracer evictions: %u\n",
-		tracer_evictions);
+		snapshot.tracer_evictions);
 	fprintf(f, "Subject BUILDING stale evictions: %u\n",
-		stale_evictions);
+		snapshot.stale_evictions);
 
 	fprintf(f, "\nObject cache effectiveness:\n");
-	lru_metrics_snapshot(obj_cache, &metrics, reset);
-	print_cache_metrics(f, &metrics);
+	print_cache_metrics(f, &snapshot.object);
+
+	if (snapshot.worker_count) {
+		unsigned int i;
+
+		cache_worker_snapshot_sort(snapshot.workers,
+					   snapshot.worker_count);
+		fprintf(f, "\nPer-worker cache effectiveness:\n");
+		for (i = 0; i < snapshot.worker_count; i++) {
+			struct cache_worker_snapshot *worker =
+				&snapshot.workers[i];
+
+			print_cache_metrics_worker(f, worker->worker_id,
+						   &worker->subject);
+			fprintf(f,
+				"  Decision worker %u Early subject cache evictions: %u\n",
+				worker->worker_id, worker->early_evictions);
+			fprintf(f,
+				"  Decision worker %u Subject BUILDING tracer evictions: %u\n",
+				worker->worker_id, worker->tracer_evictions);
+			fprintf(f,
+				"  Decision worker %u Subject BUILDING stale evictions: %u\n",
+				worker->worker_id, worker->stale_evictions);
+			print_cache_metrics_worker(f, worker->worker_id,
+						   &worker->object);
+		}
+	}
 }
 
 /*
