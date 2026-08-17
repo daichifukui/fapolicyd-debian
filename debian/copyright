@@ -143,8 +143,6 @@ Files: src/cli/ignore-mounts.c
  src/cli/ignore-mounts.h
  src/cli/rule-lint.c
  src/cli/rule-lint.h
- src/daemon/decision-defer.c
- src/daemon/decision-defer.h
  src/daemon/fanotify-fs-error.c
  src/daemon/fanotify-fs-error.h
  src/daemon/state-report.c
