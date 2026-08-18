@@ -3,3 +3,5 @@
 # of fapolicyd on Debian.
 fapolicyd: uses-dpkg-database-directly [usr/sbin/fapolicyd]
 fapolicyd: uses-dpkg-database-directly [usr/sbin/fapolicyd-cli]
+fapolicyd: uses-dpkg-database-directly [usr/libexec/fapolicyd-deb-loader]
+fapolicyd: dir-or-file-in-run [run/fapolicyd/]
