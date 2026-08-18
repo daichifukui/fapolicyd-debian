@@ -21,7 +21,7 @@ Setting rules and test
 You can copy and test the rules file using the following steps:
 
 ```
-$ sudo mkdir /etc/fapolicyd.d/rules.d
+$ sudo mkdir /etc/fapolicyd/rules.d
 $ sudo cp /usr/share/fapolicyd/sample-rules/*.rules /etc/fapolicyd/rules.d/.
 $ sudo fagenrules
 $ sudo fapolicyd --permissive --debug
