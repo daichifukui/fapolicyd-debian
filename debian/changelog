@@ -1,8 +1,17 @@
-fapolicyd (2.0-1) UNRELEASED; urgency=medium
+fapolicyd (2.0-1) unstable; urgency=medium
 
   * New upstream version 2.0
+  * d/patches
+    - Update 0001-Install-service-file-to-usr-lib-systemd.patch
+    - Disable 0005-Fix-DATA_FORMAT-for-32-bit-archs-with-64-bit-off_t.patch
+    - Remove 0006-doc-fix-groff-warnings-in-man-pages.patch
+  * d/copyright: Remove src/daemon/decision-defer.*
+  * d/README.Debian
+    - Fix typo
+    - Update
+  * d/fapolicyd.dirs: Add etc/fapolicyd/rules.d and run/fapolicyd
 
- -- Nobuhiro Iwamatsu <iwamatsu@debian.org>  Tue, 18 Aug 2026 08:45:47 +0900
+ -- Nobuhiro Iwamatsu <iwamatsu@debian.org>  Wed, 19 Aug 2026 15:31:42 +0900
 
 fapolicyd (1.5-1) unstable; urgency=medium
 
