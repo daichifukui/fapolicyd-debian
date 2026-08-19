@@ -21,8 +21,8 @@ Setting rules and test
 You can copy and test the rules file using the following steps:
 
 ```
-$ sudo mkdir /etc/fapolicyd/rules.d
 $ sudo cp /usr/share/fapolicyd/sample-rules/*.rules /etc/fapolicyd/rules.d/.
+$ sudo rm /etc/fapolicyd/rules.d/22-buildroot.rules
 $ sudo fagenrules
 $ sudo fapolicyd --permissive --debug
 ```
@@ -39,4 +39,4 @@ $sudo systemctl enable fapolicyd
 $sudo systemctl start fapolicyd
 ```
 
--- Nobuhiro Iwamatsu <iwamatsu@debian.org>  Mon, 06 Nov 2023 08:41:54 +0900
+-- Nobuhiro Iwamatsu <iwamatsu@debian.org>  Wed, 19 Aug 2026 03:27:01 +0900
