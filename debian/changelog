@@ -1,3 +1,11 @@
+fapolicyd (2.0-1.1) unstable; urgency=medium
+
+  * Non-maintainer upload.
+  * d/p/0006-Fix-large-file-support-on-32-bit-builds.patch: New patch
+    (Closes: #1146055)
+
+ -- Matheus Polkorny <polkorny@debian.org>  Tue, 13 Oct 2026 01:13:47 -0300
+
 fapolicyd (2.0-1) unstable; urgency=medium
 
   * New upstream version 2.0

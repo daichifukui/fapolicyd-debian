@@ -3,3 +3,4 @@
 0003-configure.ac-Swap-checkong-libmd-and-libdpkg.patch
 0004-Fix-section-number-of-man-files.patch
 # 0005-Fix-DATA_FORMAT-for-32-bit-archs-with-64-bit-off_t.patch
+0006-Fix-large-file-support-on-32-bit-builds.patch
