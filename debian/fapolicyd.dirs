@@ -2,4 +2,3 @@ var/lib/fapolicyd
 etc/fapolicyd/rules.d
 etc/fapolicyd/trust.d
 usr/lib/tmpfiles.d
-run/fapolicyd
